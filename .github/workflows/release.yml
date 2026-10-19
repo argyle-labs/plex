@@ -34,7 +34,7 @@ jobs:
         username: ${{ secrets.CI_REGISTRY_USER }}
         password: ${{ secrets.CI_REGISTRY_TOKEN }}
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@main
+      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@v1
         with:
           target: x86_64-unknown-linux-gnu
 
@@ -46,14 +46,14 @@ jobs:
         username: ${{ secrets.CI_REGISTRY_USER }}
         password: ${{ secrets.CI_REGISTRY_TOKEN }}
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@main
+      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@v1
         with:
           target: x86_64-unknown-linux-musl
 
   build-aarch64-darwin:
     runs-on: macos
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@main
+      - uses: argyle-labs/.github/.github/actions/job-plugin-release-build@v1
         with:
           target: aarch64-apple-darwin
 
@@ -63,7 +63,7 @@ jobs:
     permissions:
       contents: write
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-plugin-release-publish@main
+      - uses: argyle-labs/.github/.github/actions/job-plugin-release-publish@v1
         with:
           signing-key: ${{ secrets.PLUGIN_SIGNING_KEY }}
           release-token: ${{ secrets.ORCA_RELEASE_TOKEN }}
@@ -80,7 +80,7 @@ jobs:
       group: ${{ github.repository }}-stable
       cancel-in-progress: true
     steps:
-      - uses: argyle-labs/.github/.github/actions/job-release-stable-draft@main
+      - uses: argyle-labs/.github/.github/actions/job-release-stable-draft@v1
         with:
           tag: ${{ env.TAG }}
           release-token: ${{ secrets.ORCA_RELEASE_TOKEN }}

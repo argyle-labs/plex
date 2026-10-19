@@ -110,7 +110,7 @@ jobs:
         uses: docker/setup-qemu-action@v3
 
       - name: Registry login
-        uses: argyle-labs/.github/.github/actions/registry-login@main
+        uses: argyle-labs/.github/.github/actions/registry-login@v1
         with:
           registry: ${{ env.REGISTRY }}
           registry-http: ${{ env.REGISTRY_HTTP }}
