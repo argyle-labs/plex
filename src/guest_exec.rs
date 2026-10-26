@@ -6,7 +6,9 @@ use tokio::process::Command;
 
 use crate::apt_repo::{valid_target, SCRIPT};
 use crate::lifecycle::Runtime;
-use crate::security::{safe_codec_path, scrub_tokens, valid_data_dir, GREP_PATTERNS};
+use crate::security::{
+    safe_codec_path, scrub_tokens, valid_data_dir, GREP_PATTERNS, REACHABILITY_PATTERNS,
+};
 use crate::storage::{not_under_clause, repair_sql, DriftRewrite};
 
 const PLUGIN: &str = "plex";
@@ -119,6 +121,168 @@ HOME=/nonexistent "/usr/lib/plexmediaserver/Plex SQLite" -init /dev/null "$db" "
 [ -s "$dest" ] && [ -f "$dest" ] && [ ! -L "$dest" ] || { echo "backup is empty or not a regular file" >&2; exit 4; }
 [ "$(stat -c %i -- "$db")" != "$(stat -c %i -- "$dest")" ] || { echo "backup is the source inode" >&2; exit 4; }
 printf '%s\n' "$dest""#;
+
+const NATIVE_SCAN_SH: &str = r##"set -eu
+[ "$(realpath -e -- "$1")" = "$1" ] || { echo "data_dir does not resolve to itself" >&2; exit 3; }
+{
+for sub in Codecs Drivers Plug-ins; do
+  [ -d "$1/$sub" ] || continue
+  [ ! -L "$1/$sub" ] || { echo "$sub is a symlink" >&2; exit 3; }
+  find -P "$1/$sub" -xdev -mindepth 1 \( -type f -o -type l \) -exec sh -c '
+    for f do
+      case "$f" in *.so|*.so.*) so=1 ;; *) so=0 ;; esac
+      if [ -L "$f" ]; then
+        [ "$so" = 0 ] || printf "l\t-\t-\t%s\n" "$f"
+        continue
+      fi
+      magic=$(head -c4 -- "$f" 2>/dev/null | od -An -tx1 | tr -d " \n")
+      if [ "$magic" = 7f454c46 ] || [ "$so" = 1 ]; then
+        sha=$(sha256sum -- "$f" 2>/dev/null | cut -d" " -f1)
+        printf "f\t%s\t%s\t%s\n" "$magic" "${sha:--}" "$f"
+      fi
+    done' sh {} +
+done
+echo end
+} | head -c "$2""##;
+
+const PREFS_SH: &str = r##"set -eu
+[ "$(realpath -e -- "$1")" = "$1" ] || { echo "data_dir does not resolve to itself" >&2; exit 3; }
+f="$1/Preferences.xml"
+[ -f "$f" ] && [ ! -L "$f" ] || { echo "Preferences.xml missing, not regular, or a symlink" >&2; exit 3; }
+head -c 1048576 -- "$f" | tr -d '\000' | grep -a -o ' [A-Za-z0-9_.-]*="[^"]*"' | grep -a -v -i -E '^ [A-Za-z0-9_.-]*(token|mail|username|identifier|uuid|secret|password|cert|credential|auth)[A-Za-z0-9_.-]*=' || true
+echo end"##;
+
+const LOG_WINDOW_SH: &str = r##"export LC_ALL=C
+d=$1; shift
+printf 'now\t%s\n' "$(date +%s)"
+ts() { sed -n 's/^\([A-Z][a-z][a-z] [0-9]*, [0-9]* [0-9:]*\).*/\1/p'; }
+for f do
+  case "$f" in
+    "$d"/Logs/Plex\ Media\ Server.log|"$d"/Logs/Plex\ Media\ Server.[0-9].log|"$d"/Logs/Plex\ Media\ Server.[0-9][0-9].log) ;;
+    *) continue ;;
+  esac
+  [ -f "$f" ] && [ ! -L "$f" ] || continue
+  first=$(head -n 1 -- "$f" | tr -d '\000' | ts)
+  last=$(tail -n 50 -- "$f" | tr -d '\000' | ts | tail -n 1)
+  fe=-; le=-
+  [ -z "$first" ] || fe=$(date -d "$first" +%s 2>/dev/null) || fe=-
+  [ -z "$last" ] || le=$(date -d "$last" +%s 2>/dev/null) || le=-
+  printf 'log\t%s\t%s\n' "$fe" "$le"
+done
+printf 'end\twindow\n'"##;
+
+const CERTS_SH: &str = r##"set -eu
+[ "$(realpath -e -- "$1")" = "$1" ] || { echo "data_dir does not resolve to itself" >&2; exit 3; }
+c="$1/Cache"
+if [ -d "$c" ] && [ ! -L "$c" ]; then
+  printf 'cache\tpresent\n'
+  for n in cert-v2.p12 certificate.p12; do
+    f="$c/$n"
+    if [ -f "$f" ] && [ ! -L "$f" ]; then
+      printf 'cert\t%s\t%s\t%s\n' "$n" "$(stat -c %s -- "$f")" "$(stat -c %Y -- "$f")"
+    fi
+  done
+else
+  printf 'cache\tabsent\n'
+fi
+echo end"##;
+
+const TLS_PROBE_SH: &str = r##"set -eu
+[ "$(realpath -e -- "$1")" = "$1" ] || { echo "data_dir does not resolve to itself" >&2; exit 3; }
+p="$1/Preferences.xml"
+[ -f "$p" ] && [ ! -L "$p" ] || { echo "Preferences.xml missing, not regular, or a symlink" >&2; exit 3; }
+id=$(grep -a -o 'CertificateUUID="[0-9A-Fa-f]*"' -- "$p" | head -n 1 | cut -d'"' -f2)
+[ -n "$id" ] || { echo "no CertificateUUID in Preferences.xml" >&2; exit 4; }
+host="127-0-0-1.$id.plex.direct"
+printf 'tls\thost\t%s\n' "$host"
+if command -v openssl >/dev/null 2>&1; then
+  out=$(timeout 20 openssl s_client -connect 127.0.0.1:32400 -servername "$host" -verify_hostname "$host" -showcerts </dev/null 2>/dev/null) || true
+  verify=$(printf '%s\n' "$out" | sed -n 's/^ *Verify return code: *//p' | tail -n 1)
+  [ -n "$verify" ] || { echo "TLS handshake to 127.0.0.1:32400 produced no verify result" >&2; exit 5; }
+  printf 'tls\tverify\t%s\n' "$verify"
+  printf 'tls\tsent\t%s\n' "$(printf '%s\n' "$out" | grep -c -- '-----BEGIN CERTIFICATE-----' || true)"
+  leaf=$(printf '%s\n' "$out" | sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/{p;/-----END CERTIFICATE-----/q;}')
+  end=$(printf '%s\n' "$leaf" | openssl x509 -noout -enddate 2>/dev/null | sed -n 's/^notAfter=//p')
+  if [ -n "$end" ] && ep=$(date -d "$end" +%s 2>/dev/null); then
+    printf 'tls\tnotafter\t%s\n' "$ep"
+    printf 'tls\tnow\t%s\n' "$(date +%s)"
+  fi
+else
+  command -v curl >/dev/null 2>&1 || { echo "needs openssl or curl" >&2; exit 5; }
+  v=$(curl -sS -o /dev/null --max-time 20 --resolve "$host:32400:127.0.0.1" -w '%{ssl_verify_result}' "https://$host:32400/identity" 2>/dev/null) || v=
+  [ -n "$v" ] || { echo "TLS handshake to 127.0.0.1:32400 failed" >&2; exit 5; }
+  printf 'tls\tverify\t%s\n' "$v"
+fi
+echo end"##;
+
+const CERT_ASIDE_SH: &str = r##"set -eu
+dd=$1; stamp=$2
+[ "$(realpath -e -- "$dd")" = "$dd" ] || { echo "data_dir does not resolve to itself" >&2; exit 3; }
+mv --version >/dev/null 2>&1 || { echo "needs GNU mv (-T)" >&2; exit 5; }
+c="$dd/Cache"
+[ -d "$c" ] && [ ! -L "$c" ] || { echo "Cache is not a plain directory" >&2; exit 3; }
+legacy="$c/certificate.p12"
+[ -f "$legacy" ] && [ ! -L "$legacy" ] || { echo "no legacy certificate.p12" >&2; exit 3; }
+[ ! -e "$c/cert-v2.p12" ] && [ ! -L "$c/cert-v2.p12" ] || { echo "cert-v2.p12 exists; nothing to remediate" >&2; exit 3; }
+dest="$legacy.orca-legacy-$stamp"
+[ ! -e "$dest" ] && [ ! -L "$dest" ] || { echo "destination exists" >&2; exit 3; }
+mv -n -T -- "$legacy" "$dest"
+[ ! -e "$legacy" ] && [ -f "$dest" ] || { echo "move failed" >&2; exit 4; }
+printf '%s\n' "$dest""##;
+
+const SURVEY_TAIL: &str = r##"set +e
+{
+printf 'owner\t%s\t%s\n' "$owner" "$uid"
+while IFS=: read -r n x u g c h s; do
+  printf 'user\t%s\t%s\t%s\t%s\n' "$n" "$u" "$s" "$h"
+  for k in "$h/.ssh/authorized_keys" "$h/.ssh/authorized_keys2"; do
+    if [ -f "$k" ]; then
+      printf 'akeys\t%s\t%s\t%s\n' "$n" "$k" "$(grep -a -c -v -E '^[[:space:]]*(#|$)' -- "$k")"
+    fi
+  done
+done < /etc/passwd
+printf 'end\tusers\n'
+if [ -s /etc/ld.so.preload ]; then
+  printf 'preload\t%s\n' "$(head -c 512 /etc/ld.so.preload | tr '\n\t' '  ')"
+fi
+printf 'end\tpreload\n'
+find /etc/crontab /etc/anacrontab /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /var/spool/cron -xdev -type f -exec sh -c '
+  for f do
+    if dpkg -S -- "$f" >/dev/null 2>&1; then o=pkg; else o=unowned; fi
+    if grep -a -q -i -E "curl|wget|base64|/dev/tcp|/tmp/|/dev/shm|/var/tmp|nc -|ncat|socat|bash -i" -- "$f" 2>/dev/null; then s=1; else s=0; fi
+    printf "cron\t%s\t%s\t%s\n" "$o" "$s" "$f"
+  done' sh {} + 2>/dev/null
+printf 'end\tcron\n'
+home=$(getent passwd "$owner" | cut -d: -f6)
+find /etc/systemd/system /run/systemd/system /usr/local/lib/systemd/system /root/.config/systemd/user "$home/.config/systemd/user" -xdev -type f \( -name '*.service' -o -name '*.timer' -o -name '*.socket' -o -name '*.path' -o -name '*.conf' \) -exec sh -c '
+  for f do
+    if dpkg -S -- "$f" >/dev/null 2>&1; then o=pkg; else o=unowned; fi
+    if grep -a -q -i -E "curl|wget|base64|/dev/tcp|/tmp/|/dev/shm|/var/tmp|nc -|ncat|socat|bash -i" -- "$f" 2>/dev/null; then s=1; else s=0; fi
+    printf "unit\t%s\t%s\t%s\n" "$o" "$s" "$f"
+  done' sh {} + 2>/dev/null
+printf 'end\tunits\n'
+for p in /proc/[0-9]*; do
+  pid=${p#/proc/}
+  pu=$(stat -c %u -- "$p" 2>/dev/null) || continue
+  exe=$(readlink "$p/exe" 2>/dev/null) || exe=-
+  pre=0
+  if [ "$pu" = "$uid" ] && tr '\0' '\n' < "$p/environ" 2>/dev/null | grep -a -q '^LD_PRELOAD='; then pre=1; fi
+  case "$exe" in
+    /tmp/*|/dev/shm/*|/var/tmp/*|/memfd:*) show=1 ;;
+    *) show=0 ;;
+  esac
+  if [ "$pu" = "$uid" ] || [ "$show" = 1 ]; then
+    printf 'proc\t%s\t%s\t%s\t%s\n' "$pid" "$pu" "$pre" "$exe"
+  fi
+done
+printf 'end\tproc\n'
+if command -v ss >/dev/null 2>&1 && listen=$(ss -H -tulnp 2>/dev/null) && conns=$(ss -H -tnp state established 2>/dev/null); then
+  printf '%s\n' "$listen" | sed 's/^/listen\t/'
+  printf '%s\n' "$conns" | sed 's/^/conn\t/'
+  printf 'end\tnet\n'
+fi
+printf 'end\tall\n'
+} | head -c 1048576"##;
 
 fn owner_script(tail: &str) -> String {
     format!("{OWNER_PREAMBLE_SH}{tail}")
@@ -293,6 +457,34 @@ pub enum GuestOp {
     KillTranscoders {
         data_dir: String,
     },
+    IntegrityDpkgVerify,
+    IntegrityNativeScan {
+        data_dir: String,
+    },
+    IntegrityReadPrefs {
+        data_dir: String,
+    },
+    IntegrityLogWindow {
+        data_dir: String,
+        logs: Vec<String>,
+    },
+    IntegrityReachability {
+        data_dir: String,
+        log: String,
+    },
+    IntegrityCerts {
+        data_dir: String,
+    },
+    IntegrityTlsProbe {
+        data_dir: String,
+    },
+    IntegrityHostSurvey {
+        data_dir: String,
+    },
+    IntegrityCertAside {
+        data_dir: String,
+        stamp: String,
+    },
 }
 
 pub const OP_NAMES: &[&str] = &[
@@ -310,6 +502,15 @@ pub const OP_NAMES: &[&str] = &[
     "security_mk_quarantine_dir",
     "security_quarantine",
     "kill_transcoders",
+    "integrity_dpkg_verify",
+    "integrity_native_scan",
+    "integrity_read_prefs",
+    "integrity_log_window",
+    "integrity_reachability",
+    "integrity_certs",
+    "integrity_tls_probe",
+    "integrity_host_survey",
+    "integrity_cert_aside",
 ];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -503,7 +704,7 @@ pub fn check_plex_tag(audit: &LabelAudit, vmid: u32, node: &str) -> Result<()> {
     Ok(())
 }
 
-fn local_node() -> Result<String> {
+pub(crate) fn local_node() -> Result<String> {
     ["/proc/sys/kernel/hostname", "/etc/hostname"]
         .iter()
         .find_map(|p| std::fs::read_to_string(p).ok())
@@ -512,7 +713,7 @@ fn local_node() -> Result<String> {
         .context("cannot determine the local Proxmox node name")
 }
 
-async fn require_plex_tag(vmid: u32) -> Result<()> {
+pub(crate) async fn fetch_label_audit() -> Result<LabelAudit> {
     let audit = tokio::task::spawn_blocking(|| {
         plugin_toolkit::tool_call::call_json(
             "proxmox.guest.label.audit",
@@ -522,9 +723,11 @@ async fn require_plex_tag(vmid: u32) -> Result<()> {
     .await
     .context("proxmox tag lookup task")?
     .context("proxmox.guest.label.audit")?;
-    let audit: LabelAudit =
-        plugin_toolkit::serde_json::from_value(audit).context("decode proxmox label audit")?;
-    check_plex_tag(&audit, vmid, &local_node()?)
+    plugin_toolkit::serde_json::from_value(audit).context("decode proxmox label audit")
+}
+
+async fn require_plex_tag(vmid: u32) -> Result<()> {
+    check_plex_tag(&fetch_label_audit().await?, vmid, &local_node()?)
 }
 
 fn need(ok: bool, what: &str) -> Result<()> {
@@ -546,7 +749,11 @@ fn sh(script: &str, args: &[&str]) -> Vec<String> {
 }
 
 pub fn grep_script() -> String {
-    let patterns: String = GREP_PATTERNS.iter().map(|p| format!(" -e '{p}'")).collect();
+    grep_script_with(GREP_PATTERNS)
+}
+
+fn grep_script_with(patterns: &[&str]) -> String {
+    let patterns: String = patterns.iter().map(|p| format!(" -e '{p}'")).collect();
     format!(
         r#"d=$1; shift
 skipped=0
@@ -557,7 +764,7 @@ for f do
 done
 [ $# -gt 0 ] || exit 2
 rc=0
-timeout {GREP_TIMEOUT_SECS} grep -h -s -i -F -D skip{patterns} -- "$@" || rc=$?
+timeout {GREP_TIMEOUT_SECS} grep -a -h -s -i -F -D skip{patterns} -- "$@" || rc=$?
 if [ "$rc" -le 1 ] && [ "$skipped" = 1 ]; then exit 2; fi
 exit "$rc""#
     )
@@ -592,6 +799,15 @@ impl GuestOp {
             Self::SecurityMkQuarantineDir { .. } => "security_mk_quarantine_dir",
             Self::SecurityQuarantine { .. } => "security_quarantine",
             Self::KillTranscoders { .. } => "kill_transcoders",
+            Self::IntegrityDpkgVerify => "integrity_dpkg_verify",
+            Self::IntegrityNativeScan { .. } => "integrity_native_scan",
+            Self::IntegrityReadPrefs { .. } => "integrity_read_prefs",
+            Self::IntegrityLogWindow { .. } => "integrity_log_window",
+            Self::IntegrityReachability { .. } => "integrity_reachability",
+            Self::IntegrityCerts { .. } => "integrity_certs",
+            Self::IntegrityTlsProbe { .. } => "integrity_tls_probe",
+            Self::IntegrityHostSurvey { .. } => "integrity_host_survey",
+            Self::IntegrityCertAside { .. } => "integrity_cert_aside",
         }
     }
 
@@ -693,6 +909,55 @@ impl GuestOp {
                 need(valid_data_dir(data_dir), "data_dir")?;
                 plan(vec![root_sh(&owner_script(KILL_TAIL), &[data_dir])])
             }
+            Self::IntegrityDpkgVerify => plan(vec![root(&["dpkg", "--verify", PLEX_UNIT])]),
+            Self::IntegrityNativeScan { data_dir } => {
+                need(valid_data_dir(data_dir), "data_dir")?;
+                plan(vec![owner_sh(
+                    data_dir,
+                    NATIVE_SCAN_SH,
+                    &[data_dir, FIND_CAP_BYTES],
+                )])
+            }
+            Self::IntegrityReadPrefs { data_dir } => {
+                need(valid_data_dir(data_dir), "data_dir")?;
+                plan(vec![owner_sh(data_dir, PREFS_SH, &[data_dir])])
+            }
+            Self::IntegrityLogWindow { data_dir, logs } => {
+                need(valid_data_dir(data_dir), "data_dir")?;
+                need(
+                    !logs.is_empty() && logs.iter().all(|l| valid_log(data_dir, l)),
+                    "log path",
+                )?;
+                let mut args: Vec<&str> = vec![data_dir.trim_end_matches('/')];
+                args.extend(logs.iter().map(String::as_str));
+                plan(vec![owner_sh(data_dir, LOG_WINDOW_SH, &args)])
+            }
+            Self::IntegrityReachability { data_dir, log } => {
+                need(valid_data_dir(data_dir), "data_dir")?;
+                need(valid_log(data_dir, log), "log path")?;
+                plan(vec![owner_sh(
+                    data_dir,
+                    &grep_script_with(REACHABILITY_PATTERNS),
+                    &[data_dir.trim_end_matches('/'), log],
+                )])
+            }
+            Self::IntegrityCerts { data_dir } => {
+                need(valid_data_dir(data_dir), "data_dir")?;
+                plan(vec![owner_sh(data_dir, CERTS_SH, &[data_dir])])
+            }
+            Self::IntegrityTlsProbe { data_dir } => {
+                need(valid_data_dir(data_dir), "data_dir")?;
+                plan(vec![owner_sh(data_dir, TLS_PROBE_SH, &[data_dir])])
+            }
+            Self::IntegrityHostSurvey { data_dir } => {
+                need(valid_data_dir(data_dir), "data_dir")?;
+                plan(vec![root_sh(&owner_script(SURVEY_TAIL), &[data_dir])])
+            }
+            Self::IntegrityCertAside { data_dir, stamp } => {
+                need(valid_data_dir(data_dir), "data_dir")?;
+                need(valid_stamp(stamp), "stamp")?;
+                plan(vec![owner_sh(data_dir, CERT_ASIDE_SH, &[data_dir, stamp])])
+            }
         })
     }
 }
@@ -744,7 +1009,12 @@ fn scrub_bytes(b: &[u8]) -> Vec<u8> {
 }
 
 pub fn scrub_reply(op: &GuestOp, mut out: ExecOutput) -> ExecOutput {
-    if matches!(op, GuestOp::SecurityGrepLogs { .. }) {
+    if matches!(
+        op,
+        GuestOp::SecurityGrepLogs { .. }
+            | GuestOp::IntegrityReachability { .. }
+            | GuestOp::IntegrityReadPrefs { .. }
+    ) {
         out.stdout = scrub_bytes(&out.stdout);
     }
     out.stderr = scrub_bytes(&out.stderr);
@@ -996,6 +1266,34 @@ mod tests {
             GuestOp::KillTranscoders {
                 data_dir: DD.into(),
             },
+            GuestOp::IntegrityDpkgVerify,
+            GuestOp::IntegrityNativeScan {
+                data_dir: DD.into(),
+            },
+            GuestOp::IntegrityReadPrefs {
+                data_dir: DD.into(),
+            },
+            GuestOp::IntegrityLogWindow {
+                data_dir: DD.into(),
+                logs: vec![format!("{DD}/Logs/Plex Media Server.log")],
+            },
+            GuestOp::IntegrityReachability {
+                data_dir: DD.into(),
+                log: format!("{DD}/Logs/Plex Media Server.log"),
+            },
+            GuestOp::IntegrityCerts {
+                data_dir: DD.into(),
+            },
+            GuestOp::IntegrityTlsProbe {
+                data_dir: DD.into(),
+            },
+            GuestOp::IntegrityHostSurvey {
+                data_dir: DD.into(),
+            },
+            GuestOp::IntegrityCertAside {
+                data_dir: DD.into(),
+                stamp: "20261025-000000".into(),
+            },
         ]
     }
 
@@ -1019,6 +1317,13 @@ mod tests {
                     | GuestOp::SecurityListCodecs { .. }
                     | GuestOp::SecurityListLogs { .. }
                     | GuestOp::SecurityGrepLogs { .. }
+                    | GuestOp::IntegrityNativeScan { .. }
+                    | GuestOp::IntegrityReadPrefs { .. }
+                    | GuestOp::IntegrityLogWindow { .. }
+                    | GuestOp::IntegrityReachability { .. }
+                    | GuestOp::IntegrityCerts { .. }
+                    | GuestOp::IntegrityTlsProbe { .. }
+                    | GuestOp::IntegrityCertAside { .. }
             ) {
                 for s in op.plan().unwrap().steps {
                     assert_eq!(s.run_as, RunAs::Owner(DD.into()), "{}", op.name());
@@ -1449,6 +1754,180 @@ mod tests {
         assert!(json.contains("\"op\":\"sql\""));
         let back: GuestRequest = plugin_toolkit::serde_json::from_str(&json).unwrap();
         assert_eq!(back, req);
+    }
+
+    #[test]
+    fn grep_is_binary_safe() {
+        assert!(grep_script().contains("grep -a -h -s -i -F -D skip"));
+        assert!(grep_script_with(REACHABILITY_PATTERNS).contains("-e 'reachable'"));
+    }
+
+    #[test]
+    fn integrity_dpkg_verify_is_a_fixed_root_argv() {
+        let p = GuestOp::IntegrityDpkgVerify.plan().unwrap();
+        assert_eq!(p.steps.len(), 1);
+        assert_eq!(p.steps[0].run_as, RunAs::Root);
+        assert_eq!(p.steps[0].argv, ["dpkg", "--verify", "plexmediaserver"]);
+    }
+
+    #[test]
+    fn integrity_reads_are_capped_no_follow_and_owner_run() {
+        let native = GuestOp::IntegrityNativeScan {
+            data_dir: DD.into(),
+        }
+        .plan()
+        .unwrap();
+        let s = &native.steps[0];
+        assert!(s.argv[2].contains("find -P"));
+        assert!(s.argv[2].contains("-xdev"));
+        assert!(s.argv[2].contains("head -c \"$2\""));
+        assert!(s.argv[2].contains("sha256sum"));
+        assert_eq!(s.argv[4..], [DD, FIND_CAP_BYTES]);
+        let prefs = GuestOp::IntegrityReadPrefs {
+            data_dir: DD.into(),
+        }
+        .plan()
+        .unwrap();
+        let script = &prefs.steps[0].argv[2];
+        assert!(script.contains("[ ! -L \"$f\" ]"));
+        assert!(script.contains("head -c 1048576"));
+        assert!(script.contains("token|mail|username|identifier|uuid|secret|password|cert|credential|auth"));
+    }
+
+    #[test]
+    fn integrity_log_ops_validate_paths() {
+        let window = |l: String| GuestOp::IntegrityLogWindow {
+            data_dir: DD.into(),
+            logs: vec![l],
+        };
+        assert!(window(format!("{DD}/Logs/Plex Media Server.1.log"))
+            .plan()
+            .is_ok());
+        assert!(window("/etc/shadow".into()).plan().is_err());
+        assert!(window(format!("{DD}/Logs/../x/Plex.log")).plan().is_err());
+        assert!(GuestOp::IntegrityLogWindow {
+            data_dir: DD.into(),
+            logs: vec![]
+        }
+        .plan()
+        .is_err());
+        let reach = |l: String| GuestOp::IntegrityReachability {
+            data_dir: DD.into(),
+            log: l,
+        };
+        assert!(reach(format!("{DD}/Logs/Plex Media Server.log"))
+            .plan()
+            .is_ok());
+        assert!(reach("/var/log/syslog".into()).plan().is_err());
+    }
+
+    #[test]
+    fn integrity_host_survey_runs_as_root_after_owner_resolution() {
+        let p = GuestOp::IntegrityHostSurvey {
+            data_dir: DD.into(),
+        }
+        .plan()
+        .unwrap();
+        let s = &p.steps[0];
+        assert_eq!(s.run_as, RunAs::Root);
+        assert!(s.argv[2].contains("uid 0; refusing"));
+        assert!(s.argv[2].ends_with("| head -c 1048576"));
+        for section in ["users", "preload", "cron", "units", "proc", "net", "all"] {
+            assert!(s.argv[2].contains(&format!("'end\\t{section}\\n'")), "{section}");
+        }
+        assert_eq!(s.argv[4], DD);
+    }
+
+    #[test]
+    fn cert_aside_is_owner_run_with_a_validated_stamp() {
+        let aside = |stamp: &str| GuestOp::IntegrityCertAside {
+            data_dir: DD.into(),
+            stamp: stamp.into(),
+        };
+        let p = aside("20261025-000000").plan().unwrap();
+        assert_eq!(p.steps[0].run_as, RunAs::Owner(DD.into()));
+        assert!(p.steps[0].argv[2].contains("mv -n -T --"));
+        assert!(p.steps[0].argv[2].contains("cert-v2.p12 exists; nothing to remediate"));
+        assert_eq!(p.steps[0].argv[4..], [DD, "20261025-000000"]);
+        assert!(aside("../../etc").plan().is_err());
+        assert!(aside("").plan().is_err());
+    }
+
+    #[test]
+    fn integrity_replies_are_scrubbed() {
+        for op in [
+            GuestOp::IntegrityReadPrefs {
+                data_dir: DD.into(),
+            },
+            GuestOp::IntegrityReachability {
+                data_dir: DD.into(),
+                log: format!("{DD}/Logs/Plex Media Server.log"),
+            },
+        ] {
+            let out = ExecOutput {
+                success: true,
+                code: Some(0),
+                status: "exit status: 0".into(),
+                stdout: b" customConnections=\"https://x?X-Plex-Token=SECRET123\"\n".to_vec(),
+                stderr: Vec::new(),
+            };
+            let text = String::from_utf8(scrub_reply(&op, out).stdout).unwrap();
+            assert!(!text.contains("SECRET123"), "{}", op.name());
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn prefs_script_drops_secret_attributes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        std::fs::write(
+            root.join("Preferences.xml"),
+            "<?xml version=\"1.0\"?>\n<Preferences OldestPreviousVersion=\"1.0\" PlexOnlineToken=\"SECRET\" PlexOnlineMail=\"a@b\" allowedNetworks=\"10.0.0.0/8\" TranscoderH264Options=\"dump-yuv\" CertificateUUID=\"abc\"/>\n",
+        )
+        .unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(PREFS_SH)
+            .arg("t")
+            .arg(&root)
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("allowedNetworks=\"10.0.0.0/8\""));
+        assert!(text.contains("TranscoderH264Options=\"dump-yuv\""));
+        assert!(!text.contains("SECRET") && !text.contains("PlexOnlineMail"));
+        assert!(!text.contains("CertificateUUID"));
+        assert!(text.trim_end().ends_with("end"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_scan_script_lists_elf_and_so_with_hashes() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().canonicalize().unwrap();
+        let codecs = root.join("Codecs/abc-linux-x86_64");
+        std::fs::create_dir_all(&codecs).unwrap();
+        std::fs::create_dir_all(root.join("Plug-ins")).unwrap();
+        std::fs::write(codecs.join("libx_decoder.so"), b"\x7fELFpayload").unwrap();
+        std::fs::write(codecs.join("note.txt"), b"hello").unwrap();
+        std::fs::write(root.join("Plug-ins/zzevil.so"), b"junk").unwrap();
+        let out = std::process::Command::new("sh")
+            .arg("-c")
+            .arg(NATIVE_SCAN_SH)
+            .arg("t")
+            .arg(&root)
+            .arg("4194304")
+            .output()
+            .unwrap();
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("libx_decoder.so"));
+        assert!(text.contains("zzevil.so"));
+        assert!(!text.contains("note.txt"));
+        assert!(text.contains("\t7f454c46\t"));
+        assert!(text.trim_end().ends_with("end"));
     }
 
     #[cfg(target_os = "linux")]

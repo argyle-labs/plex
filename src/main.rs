@@ -17,5 +17,6 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
     Plugin::named("plex")
         .version(env!("CARGO_PKG_VERSION"))
         .tools(["plex."])
+        .security(plex::integrity::PlexIntegrityScanner)
         .serve()
 }

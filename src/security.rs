@@ -7,7 +7,7 @@ use plugin_toolkit::prelude::*;
 
 pub const MIN_PATCHED_VERSION: &str = "1.42.2.10157";
 
-const DEFAULT_DATA_DIR: &str =
+pub(crate) const DEFAULT_DATA_DIR: &str =
     "/var/lib/plexmediaserver/Library/Application Support/Plex Media Server";
 
 const MTIME_OUTLIER_SECS: f64 = 86_400.0;
@@ -31,6 +31,8 @@ pub(crate) const GREP_PATTERNS: &[&str] = &[
     "dump%2dyuv",
     "resources/x?resource_name=",
 ];
+
+pub(crate) const REACHABILITY_PATTERNS: &[&str] = &["reachable", "ssl certificate problem"];
 
 const QUARANTINE_NOTE: &str = "quarantined files sit in a root-owned 0700 dir under /var/lib/orca-quarantine/plex inside the guest (in a docker container this is the writable layer and is lost when the container is recreated); copy them off-box for analysis and delete";
 
@@ -426,7 +428,7 @@ pub fn scrub_tokens(line: &str) -> String {
     out
 }
 
-fn is_non_wan_ip(ip: &str) -> bool {
+pub(crate) fn is_non_wan_ip(ip: &str) -> bool {
     match ip.parse::<std::net::IpAddr>() {
         Ok(std::net::IpAddr::V4(a)) => {
             let o = a.octets();
@@ -449,7 +451,7 @@ fn is_non_wan_ip(ip: &str) -> bool {
     }
 }
 
-fn split_addr(addr: &str) -> String {
+pub(crate) fn split_addr(addr: &str) -> String {
     if let Some(rest) = addr.strip_prefix('[') {
         return rest.split(']').next().unwrap_or(rest).to_string();
     }
@@ -459,7 +461,7 @@ fn split_addr(addr: &str) -> String {
     addr.to_string()
 }
 
-fn client_of(line: &str) -> (Option<String>, Option<bool>) {
+pub(crate) fn client_of(line: &str) -> (Option<String>, Option<bool>) {
     let Some(start) = line.find("Request: [") else {
         return (None, None);
     };
@@ -596,7 +598,7 @@ fn protocol_targets_server(lower: &str, server_ips: &[String]) -> bool {
     }
 }
 
-fn classify_line(
+pub(crate) fn classify_line(
     lower: &str,
     wan: bool,
     server_ips: &[String],
@@ -704,7 +706,7 @@ pub fn quarantine_path(quarantine_dir: &str, codecs_dir: &str, file: &str) -> St
     format!("{quarantine_dir}/{rel}.{}.quarantined", short_hash(full))
 }
 
-async fn list_codec_entries(guest: &Guest, data_dir: &str) -> Result<Vec<CodecEntry>> {
+pub(crate) async fn list_codec_entries(guest: &Guest, data_dir: &str) -> Result<Vec<CodecEntry>> {
     let out = exec(
         guest,
         GuestOp::SecurityListCodecs {
@@ -716,12 +718,12 @@ async fn list_codec_entries(guest: &Guest, data_dir: &str) -> Result<Vec<CodecEn
     Ok(parse_find_output(&out))
 }
 
-struct LogScan {
-    output: String,
-    partial: bool,
+pub(crate) struct LogScan {
+    pub(crate) output: String,
+    pub(crate) partial: bool,
 }
 
-async fn scan_logs(guest: &Guest, data_dir: &str) -> Result<Option<LogScan>> {
+pub(crate) async fn list_logs(guest: &Guest, data_dir: &str) -> Result<Vec<String>> {
     let listed = exec(
         guest,
         GuestOp::SecurityListLogs {
@@ -730,14 +732,18 @@ async fn scan_logs(guest: &Guest, data_dir: &str) -> Result<Option<LogScan>> {
     )
     .await?
     .checked("list Plex logs")?;
-    let logs: Vec<String> = listed
+    Ok(listed
         .split('\0')
         .filter(|p| !p.is_empty())
         .map(str::to_string)
-        .collect();
-    if logs.is_empty() {
-        return Ok(None);
-    }
+        .collect())
+}
+
+pub(crate) async fn grep_logs(
+    guest: &Guest,
+    data_dir: &str,
+    logs: Vec<String>,
+) -> Result<Option<LogScan>> {
     let out = exec(
         guest,
         GuestOp::SecurityGrepLogs {
@@ -758,6 +764,14 @@ async fn scan_logs(guest: &Guest, data_dir: &str) -> Result<Option<LogScan>> {
         })),
         _ => Ok(None),
     }
+}
+
+async fn scan_logs(guest: &Guest, data_dir: &str) -> Result<Option<LogScan>> {
+    let logs = list_logs(guest, data_dir).await?;
+    if logs.is_empty() {
+        return Ok(None);
+    }
+    grep_logs(guest, data_dir, logs).await
 }
 
 pub(crate) fn valid_user(u: &str) -> bool {

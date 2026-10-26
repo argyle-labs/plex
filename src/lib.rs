@@ -9,6 +9,9 @@
 //!   `/library/sections/all`.
 //! - `plex.transcode_health` — **core diagnosis.** Per-session transcode state
 //!   from `/status/sessions`, flagging hardware-vs-software (CPU) fallback.
+//! - `plex.integrity` — read-only integrity scan of one Plex unit, also
+//!   registered as the `plex-integrity` security scanner.
+//! - `plex.cert_remediate` — move a lone legacy certificate aside.
 //! - `plex.{install, update, backup, restore}` — full deployment lifecycle,
 //!   wrapping the repo's `scripts/` + `lxc/` bootstrap as orca tools.
 //!
@@ -30,6 +33,7 @@ pub mod account;
 pub mod apt_repo;
 pub mod diag;
 pub mod guest_exec;
+pub mod integrity;
 pub mod lifecycle;
 pub mod remediation;
 pub mod security;

@@ -122,6 +122,8 @@ surface**, identical across **CLI, MCP, and REST** (generated from one
 | `plex.server_info` | server name / version / platform |
 | `plex.libraries` | configured library sections + paths |
 | `plex.transcode_health` | classify active sessions; flag **software (CPU) fallback** (HW accel not engaging) |
+| `plex.integrity` | read-only integrity scan of one Plex lxc/container unit (admin); the same report the `plex-integrity` security scanner feeds to the findings store — see [docs/integrity.md](docs/integrity.md) |
+| `plex.cert_remediate` | move a lone legacy `Cache/certificate.p12` aside and optionally restart Plex (admin, `dryRun`-aware) |
 
 ```sh
 orca plex transcode_health --endpoint media   # is hardware transcode actually engaging?
@@ -141,6 +143,7 @@ Requirements:
 - **Plex user, never root:** ops that read or write the Plex data dir (SQL, DB backup, Codecs/Logs listing, log scan) run as the data dir's owner, and a root-owned data dir is refused.
 - **Guest tools:** the guest or container needs `runuser` and GNU coreutils (`realpath -e`, `mv -T`, `stat -c`). busybox images fail with a clear error.
 - **DB backup:** uses Plex SQLite's `.backup` for a consistent snapshot. SQLite safe mode blocks `.backup`, so this one fixed command runs without `-safe`, with a destination path built and validated in the plugin. All other SQL runs with `-safe`, plus `-readonly` for reads.
+- **Integrity ops:** `plex.integrity` adds named read ops (`integrity_dpkg_verify`, `integrity_native_scan`, `integrity_read_prefs`, `integrity_log_window`, `integrity_reachability`, `integrity_certs`, `integrity_tls_probe`, `integrity_host_survey`) and one named write op (`integrity_cert_aside`). Reads of the Plex tree run as the data dir's owner; `dpkg --verify` and the host survey run as root inside the guest. Preferences.xml is filtered in the guest so tokens, mail, usernames and identifiers never leave it.
 - **Quarantine:** quarantined Codecs files go to a root-owned 0700 directory under `/var/lib/orca-quarantine/plex` inside the guest. In a container that directory is in the writable layer, so it is lost when the container is recreated.
 
 ## Layout
