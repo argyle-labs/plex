@@ -113,11 +113,9 @@ fn match_target<'a>(servers: &'a [ServerPresence], target: &str) -> Option<&'a S
     })
 }
 
-/// **Self-heal one Plex server.** Runs the ladder: query plex.tv (tier-1 nudge
-/// that re-announces presence), read the target's freshness, and — only if it
-/// is still `stale` — restart the service in its guest (tier-2). Returns what it
-/// found and what it did.
 #[orca_tool(
+    id = "01a267c1-ed5c-7dac-bd18-0dbf9bf052a5",
+    description = "**Self-heal one Plex server.** Runs the ladder: query plex.tv (tier-1 nudge that re-announces presence), read the target's freshness, and — only if it is still `stale` — restart the service in its guest (tier-2). Returns what it found and what it did.",
     domain = "plex",
     verb = "heal",
     tool_calls = ["proxmox.guest.label.audit"]

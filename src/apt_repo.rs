@@ -63,10 +63,9 @@ fn parse_output(stdout: &str, dry_run: bool) -> PlexAptRepoRepairOutput {
     }
 }
 
-/// **Repair the Plex apt source** in its guest: removes stale `downloads.plex.tv`
-/// sources and the old keyring, installs the v2 key, and writes the canonical
-/// `repo.plex.tv` source. Idempotent; `dryRun` lists the actions without applying.
 #[orca_tool(
+    id = "01a267c1-ed5b-70c1-a254-3d0de3ee8061",
+    description = "**Repair the Plex apt source** in its guest: removes stale `downloads.plex.tv` sources and the old keyring, installs the v2 key, and writes the canonical `repo.plex.tv` source. Idempotent; `dryRun` lists the actions without applying.",
     domain = "plex",
     verb = "apt_repo_repair",
     role = "admin",

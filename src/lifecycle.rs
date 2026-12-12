@@ -154,11 +154,12 @@ pub struct PlexInstallOutput {
     pub log: String,
 }
 
-/// **Provision a Plex deployment.** On `lxc`, runs the Proxmox `provision.sh`
-/// bootstrap (create CT, GPU passthrough, install, start). On `docker`, brings
-/// up the Compose stack. GPU passthrough is wired by default; pass `no_gpu`
-/// for a software-only minimal install.
-#[orca_tool(domain = "plex", verb = "install")]
+#[orca_tool(
+    id = "01a267c1-ed5d-7881-a78b-371917461ae7",
+    domain = "plex",
+    verb = "install",
+    description = "**Provision a Plex deployment.** On `lxc`, runs the Proxmox `provision.sh` bootstrap (create CT, GPU passthrough, install, start). On `docker`, brings up the Compose stack. GPU passthrough is wired by default; pass `no_gpu` for a software-only minimal install."
+)]
 async fn plex_install(args: PlexInstallArgs, _ctx: &ToolCtx) -> Result<PlexInstallOutput> {
     let output = match args.runtime {
         Runtime::Lxc => {
@@ -278,11 +279,9 @@ pub struct PlexUpdateOutput {
     pub version: Option<String>,
 }
 
-/// **Update a Plex deployment** to the head of a release channel. On `docker`,
-/// re-pulls the channel image tag and recreates the container. On `lxc`, runs
-/// the apt source repair, the in-CT package upgrade, and reads back the
-/// installed version.
 #[orca_tool(
+    id = "01a267c1-ed5d-7c85-8d29-876b9eac8153",
+    description = "**Update a Plex deployment** to the head of a release channel. On `docker`, re-pulls the channel image tag and recreates the container. On `lxc`, runs the apt source repair, the in-CT package upgrade, and reads back the installed version.",
     domain = "plex",
     verb = "update",
     tool_calls = ["proxmox.guest.label.audit"]
@@ -374,12 +373,9 @@ pub struct PlexRestartOutput {
     pub log: String,
 }
 
-/// **Restart the Plex service in its guest (tier-2 self-heal).** On `lxc`, runs
-/// `systemctl restart plexmediaserver` inside the CT via `pct exec`. On
-/// `docker`, restarts the container. Forces a fresh plex.tv announce when the
-/// tier-1 nudge (`plex.discover`) is not enough. Runs host-local — no orca mesh
-/// dependency.
 #[orca_tool(
+    id = "01a267c1-ed5d-789c-a2a5-a853a2489be2",
+    description = "**Restart the Plex service in its guest (tier-2 self-heal).** On `lxc`, runs `systemctl restart plexmediaserver` inside the CT via `pct exec`. On `docker`, restarts the container. Forces a fresh plex.tv announce when the tier-1 nudge (`plex.discover`) is not enough. Runs host-local — no orca mesh dependency.",
     domain = "plex",
     verb = "restart",
     tool_calls = ["proxmox.guest.label.audit"]
@@ -451,11 +447,12 @@ pub struct PlexBackupOutput {
     pub archive: String,
 }
 
-/// **Back up the Plex `/config` volume** to a `.tar.gz` in the destination
-/// directory. The Plex-regenerated `Cache/`, `Crash Reports/`, and `Logs/`
-/// trees are excluded — only durable Preferences/metadata/databases is
-/// archived.
-#[orca_tool(domain = "plex", verb = "backup")]
+#[orca_tool(
+    id = "01a267c1-ed5d-7314-ac2e-12b70ec2465b",
+    domain = "plex",
+    verb = "backup",
+    description = "**Back up the Plex `/config` volume** to a `.tar.gz` in the destination directory. The Plex-regenerated `Cache/`, `Crash Reports/`, and `Logs/` trees are excluded — only durable Preferences/metadata/databases is archived."
+)]
 async fn plex_backup(args: PlexBackupArgs, _ctx: &ToolCtx) -> Result<PlexBackupOutput> {
     backup_config(&args).await
 }
@@ -527,10 +524,12 @@ pub struct PlexRestoreOutput {
     pub config_path: String,
 }
 
-/// **Restore the Plex `/config` volume** from a `.tar.gz` produced by
-/// `plex.backup`. The service should be stopped before restoring; this tool
-/// only extracts the archive over the config directory.
-#[orca_tool(domain = "plex", verb = "restore")]
+#[orca_tool(
+    id = "01a267c1-ed5d-7fc5-8d39-820233f41933",
+    domain = "plex",
+    verb = "restore",
+    description = "**Restore the Plex `/config` volume** from a `.tar.gz` produced by `plex.backup`. The service should be stopped before restoring; this tool only extracts the archive over the config directory."
+)]
 async fn plex_restore(args: PlexRestoreArgs, _ctx: &ToolCtx) -> Result<PlexRestoreOutput> {
     restore_config(args).await
 }

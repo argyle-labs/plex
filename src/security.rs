@@ -957,12 +957,9 @@ async fn audit(args: &PlexSecurityAuditArgs) -> Result<PlexSecurityAuditReport> 
     })
 }
 
-/// **Audit a Plex server** for the companion-proxy SSRF / transcoder `dump-yuv`
-/// RCE chain: version, suspicious prefs, Codecs directory tampering, log
-/// indicators, and remote exposure. Read-only. A payload that reuses a shipped
-/// codec name is only caught when a pref references it; mtime outliers alone
-/// are warnings because Plex fetches codecs lazily.
 #[orca_tool(
+    id = "01a267c1-ed5b-732c-ad31-c740e686f0db",
+    description = "**Audit a Plex server** for the companion-proxy SSRF / transcoder `dump-yuv` RCE chain: version, suspicious prefs, Codecs directory tampering, log indicators, and remote exposure. Read-only. A payload that reuses a shipped codec name is only caught when a pref references it; mtime outliers alone are warnings because Plex fetches codecs lazily.",
     domain = "plex",
     verb = "security_audit",
     role = "admin",
@@ -1081,12 +1078,9 @@ pub fn remaining_suspects(
         .collect()
 }
 
-/// **Harden a Plex server** against the companion-proxy SSRF / transcoder
-/// `dump-yuv` RCE chain. DESTRUCTIVE: clears malicious Transcoder prefs,
-/// moves suspect Codecs files into a root-owned 0700 quarantine dir (regular
-/// files chmod 000, symlinks moved as links, never deleted), and can disable remote publishing, kill transcoders and restart
-/// Plex. `dryRun` reports the plan without changing anything.
 #[orca_tool(
+    id = "01a267c1-ed5b-759b-9f74-df4cb9d42a73",
+    description = "**Harden a Plex server** against the companion-proxy SSRF / transcoder `dump-yuv` RCE chain. DESTRUCTIVE: clears malicious Transcoder prefs, moves suspect Codecs files into a root-owned 0700 quarantine dir (regular files chmod 000, symlinks moved as links, never deleted), and can disable remote publishing, kill transcoders and restart Plex. `dryRun` reports the plan without changing anything.",
     domain = "plex",
     verb = "security_harden",
     title = "Harden Plex (destructive)",

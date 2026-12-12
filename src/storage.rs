@@ -351,10 +351,9 @@ fn default_data_dir() -> String {
     DEFAULT_DATA_DIR.to_string()
 }
 
-/// **Detect media-storage problems** on a Plex instance: a library root not
-/// backed by a live mount, and per-item / subtitle paths stranded under a
-/// retired root. Read-only; each issue carries the rewrite that would fix it.
 #[orca_tool(
+    id = "01a267c1-ed5c-7f9d-94f3-41b657c47fb0",
+    description = "**Detect media-storage problems** on a Plex instance: a library root not backed by a live mount, and per-item / subtitle paths stranded under a retired root. Read-only; each issue carries the rewrite that would fix it.",
     domain = "plex",
     verb = "storage_check",
     tool_calls = ["proxmox.guest.label.audit"]
@@ -400,12 +399,9 @@ pub struct PlexStorageRepairOutput {
     pub backup: Option<String>,
 }
 
-/// **Remediate storage drift.** Recomputes the plan via `storage_check`, then
-/// (with `apply`) stops Plex, backs up the library DB, rewrites the three
-/// path-bearing columns (`media_parts.file`, `media_streams.url`,
-/// `section_locations.root_path`) for each drifted root, and restarts. Dry-run
-/// by default.
 #[orca_tool(
+    id = "01a267c1-ed5c-7cd1-822f-09e74eaf0437",
+    description = "**Remediate storage drift.** Recomputes the plan via `storage_check`, then (with `apply`) stops Plex, backs up the library DB, rewrites the three path-bearing columns (`media_parts.file`, `media_streams.url`, `section_locations.root_path`) for each drifted root, and restarts. Dry-run by default.",
     domain = "plex",
     verb = "storage_repair",
     tool_calls = ["proxmox.guest.label.audit"]
