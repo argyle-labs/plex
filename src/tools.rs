@@ -107,11 +107,12 @@ pub struct PlexDiscoverReport {
     pub any_stale: bool,
 }
 
-/// **Presence health.** Discover the account's owned Plex servers via plex.tv
-/// and report each one's announce freshness (`fresh` / `stale` / `unknown`).
-/// Detects the "healthy locally but invisible to players" failure and, by the
-/// act of querying, performs the tier-1 re-announce nudge.
-#[orca_tool(domain = "plex", verb = "discover")]
+#[orca_tool(
+    id = "01a267c1-ed5b-7eaf-a7a0-3a93ba2d1cc9",
+    domain = "plex",
+    verb = "discover",
+    description = "**Presence health.** Discover the account's owned Plex servers via plex.tv and report each one's announce freshness (`fresh` / `stale` / `unknown`). Detects the \"healthy locally but invisible to players\" failure and, by the act of querying, performs the tier-1 re-announce nudge."
+)]
 async fn plex_discover(args: PlexDiscoverArgs, _ctx: &ToolCtx) -> Result<PlexDiscoverReport> {
     let threshold = args
         .threshold_secs
@@ -177,8 +178,12 @@ impl From<ServerInfo> for PlexServerInfoOutput {
     }
 }
 
-/// Server name, version, and platform from the Plex root endpoint.
-#[orca_tool(domain = "plex", verb = "server_info")]
+#[orca_tool(
+    id = "01a267c1-ed5b-798b-b50e-f995ef78e73a",
+    domain = "plex",
+    verb = "server_info",
+    description = "Server name, version, and platform from the Plex root endpoint."
+)]
 async fn plex_server_info(
     args: PlexServerInfoArgs,
     _ctx: &ToolCtx,
@@ -225,8 +230,12 @@ impl From<LibrarySection> for PlexLibrary {
     }
 }
 
-/// Configured library sections on a registered Plex server.
-#[orca_tool(domain = "plex", verb = "libraries")]
+#[orca_tool(
+    id = "01a267c1-ed5b-78b3-88a6-7ebc4d9b4188",
+    domain = "plex",
+    verb = "libraries",
+    description = "Configured library sections on a registered Plex server."
+)]
 async fn plex_libraries(args: PlexLibrariesArgs, _ctx: &ToolCtx) -> Result<PlexLibrariesOutput> {
     let libraries = make_client(&args.endpoint)?
         .libraries()
@@ -271,10 +280,12 @@ pub struct PlexTranscodeHealthOutput {
     pub sessions: Vec<SessionTranscodeHealth>,
 }
 
-/// **Core diagnosis.** Classify every active Plex session as direct-play,
-/// hardware transcode, or software (CPU) fallback, and flag whether hardware
-/// acceleration is failing to engage.
-#[orca_tool(domain = "plex", verb = "transcode_health")]
+#[orca_tool(
+    id = "01a267c1-ed5b-73e3-8fdf-fbaaa9b8c4c2",
+    domain = "plex",
+    verb = "transcode_health",
+    description = "**Core diagnosis.** Classify every active Plex session as direct-play, hardware transcode, or software (CPU) fallback, and flag whether hardware acceleration is failing to engage."
+)]
 async fn plex_transcode_health(
     args: PlexTranscodeHealthArgs,
     _ctx: &ToolCtx,
