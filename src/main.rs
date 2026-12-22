@@ -17,5 +17,5 @@ fn main() -> plugin_toolkit::anyhow::Result<()> {
     Plugin::named("plex")
         .version(env!("CARGO_PKG_VERSION"))
         .tools(["plex."])
-        .serve()
+        .serve(&plugin_toolkit::tool_registry::INVENTORY_DISPATCHER)
 }
