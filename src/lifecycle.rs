@@ -4,19 +4,19 @@
 //! deploy lifecycle of a Plex instance — provision, version bump, and config
 //! backup/restore — driving the host's container runtime (`pct` for Proxmox
 //! LXC, `docker` for Compose) and `tar` for the `/config` volume through
-//! `tokio::process::Command`. There is no parallel shell glue: the bootstrap
+//! `plugin_toolkit::process::Command`. There is no parallel shell glue: the bootstrap
 //! scripts in `scripts/` + `lxc/` are the curl-bootstrap payload these tools
 //! orchestrate, and every capability is reachable as an orca tool.
 //!
 //! Imports flow through `plugin_toolkit::prelude::*` only — the toolkit is the
-//! single gateway. Process exec uses the toolkit's re-exported `tokio`.
-#![allow(clippy::disallowed_types)]
+//! single gateway.
 
-use crate::guest_exec::{exec, ExecOutput, Guest, GuestOp, ServiceAction};
+use crate::guest_exec::{exec, Guest, GuestOp, ServiceAction};
 use std::path::Path;
 
+use plugin_toolkit::lifecycle::{run, stdout_string, timestamp};
 use plugin_toolkit::prelude::*;
-use tokio::process::Command;
+use plugin_toolkit::process::Command;
 
 /// Where a Plex instance is deployed — selects which runtime the lifecycle
 /// tools drive.
@@ -79,19 +79,6 @@ impl Channel {
 /// Run a command, capturing output, and map a non-zero exit to an error that
 /// carries stderr — the lifecycle tools surface the runtime's own message
 /// rather than a bare exit code.
-async fn run(cmd: &mut Command) -> Result<ExecOutput> {
-    let output: ExecOutput = cmd
-        .output()
-        .await
-        .with_context(|| "failed to spawn command".to_string())?
-        .into();
-    if !output.success {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        bail!("command failed ({}): {}", output.status, stderr.trim());
-    }
-    Ok(output)
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
 // plex.install — provision an LXC or Compose deployment
 // ═══════════════════════════════════════════════════════════════════════════
@@ -168,35 +155,37 @@ async fn plex_install(args: PlexInstallArgs, _ctx: &ToolCtx) -> Result<PlexInsta
                 .bootstrap_path
                 .clone()
                 .unwrap_or_else(|| "lxc/provision.sh".to_string());
-            let mut cmd = Command::new("bash");
-            cmd.arg(&script).arg(vmid.to_string());
-            cmd.arg("--config").arg(&args.config_path);
+            let mut cmd = Command::new("bash")
+                .arg(&script)
+                .arg(vmid.to_string())
+                .arg("--config")
+                .arg(&args.config_path);
             if let Some(media) = &args.media_path {
-                cmd.arg("--media").arg(media);
+                cmd = cmd.arg("--media").arg(media);
             }
             if args.no_gpu {
-                cmd.arg("--no-gpu");
+                cmd = cmd.arg("--no-gpu");
             }
-            run(&mut cmd).await?
+            run(cmd).await?
         }
         Runtime::Docker => {
             let compose = args
                 .bootstrap_path
                 .clone()
                 .unwrap_or_else(|| "compose.yml".to_string());
-            let mut cmd = Command::new("docker");
-            cmd.arg("compose")
+            run(Command::new("docker")
+                .arg("compose")
                 .arg("-f")
                 .arg(&compose)
                 .arg("up")
-                .arg("-d");
-            run(&mut cmd).await?
+                .arg("-d"))
+            .await?
         }
     };
     Ok(PlexInstallOutput {
         provisioned: true,
         runtime: args.runtime,
-        log: String::from_utf8_lossy(&output.stdout).into_owned(),
+        log: stdout_string(&output),
     })
 }
 
@@ -308,7 +297,7 @@ async fn plex_update(args: PlexUpdateArgs, _ctx: &ToolCtx) -> Result<PlexUpdateO
     Ok(PlexUpdateOutput {
         updated: true,
         image_tag: tag.to_string(),
-        log: String::from_utf8_lossy(&output.stdout).into_owned(),
+        log: stdout_string(&output),
         version: None,
     })
 }
@@ -407,7 +396,7 @@ pub(crate) async fn restart_service(args: PlexRestartArgs) -> Result<PlexRestart
     Ok(PlexRestartOutput {
         restarted: true,
         runtime: args.runtime,
-        log: String::from_utf8_lossy(&output.stdout).into_owned(),
+        log: stdout_string(&output),
     })
 }
 
@@ -465,7 +454,7 @@ async fn backup_config(args: &PlexBackupArgs) -> Result<PlexBackupOutput> {
     }
     run(Command::new("mkdir").arg("-p").arg(&args.destination)).await?;
 
-    let stamp = now_stamp();
+    let stamp = timestamp();
     let archive = format!(
         "{}/plex-config-{}.tar.gz",
         args.destination.trim_end_matches('/'),
@@ -550,12 +539,6 @@ async fn restore_config(args: PlexRestoreArgs) -> Result<PlexRestoreOutput> {
         restored: true,
         config_path: args.config_path,
     })
-}
-
-/// UTC timestamp `YYYYMMDD-HHMMSS` for archive names, via the orca core datetime
-/// seam (`plugin_toolkit::time::Timestamp`) — no direct `chrono`.
-fn now_stamp() -> String {
-    plugin_toolkit::time::Timestamp::now().compact()
 }
 
 #[cfg(test)]

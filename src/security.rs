@@ -117,19 +117,6 @@ fn finding(kind: &str, severity: Severity, detail: impl Into<String>) -> Securit
     }
 }
 
-fn parse_version(v: &str) -> Vec<u64> {
-    v.split('-')
-        .next()
-        .unwrap_or("")
-        .split('.')
-        .map(|p| p.parse().unwrap_or(0))
-        .collect()
-}
-
-pub fn version_below(version: &str, minimum: &str) -> bool {
-    parse_version(version) < parse_version(minimum)
-}
-
 fn is_transcoder_options(id: &str) -> bool {
     id.starts_with("Transcoder") && id.ends_with("Options")
 }
@@ -837,7 +824,7 @@ async fn audit(args: &PlexSecurityAuditArgs) -> Result<PlexSecurityAuditReport> 
 
     let version = client.identity_version().await.context("read /identity")?;
     match version.as_deref() {
-        Some(v) if version_below(v, MIN_PATCHED_VERSION) => findings.push(finding(
+        Some(v) if plugin_toolkit::version::below(v, MIN_PATCHED_VERSION) => findings.push(finding(
             "version_unpatched",
             Severity::Critical,
             format!(
@@ -1278,10 +1265,22 @@ mod tests {
 
     #[test]
     fn version_threshold() {
-        assert!(version_below("1.42.2.10156-f737b826c", MIN_PATCHED_VERSION));
-        assert!(version_below("1.41.9.9999", MIN_PATCHED_VERSION));
-        assert!(!version_below("1.42.2.10157-abc", MIN_PATCHED_VERSION));
-        assert!(!version_below("1.43.0.1", MIN_PATCHED_VERSION));
+        assert!(plugin_toolkit::version::below(
+            "1.42.2.10156-f737b826c",
+            MIN_PATCHED_VERSION
+        ));
+        assert!(plugin_toolkit::version::below(
+            "1.41.9.9999",
+            MIN_PATCHED_VERSION
+        ));
+        assert!(!plugin_toolkit::version::below(
+            "1.42.2.10157-abc",
+            MIN_PATCHED_VERSION
+        ));
+        assert!(!plugin_toolkit::version::below(
+            "1.43.0.1",
+            MIN_PATCHED_VERSION
+        ));
     }
 
     #[test]
