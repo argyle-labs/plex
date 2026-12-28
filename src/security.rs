@@ -1072,7 +1072,7 @@ pub fn remaining_suspects(
     verb = "security_harden",
     title = "Harden Plex (destructive)",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
     dry_run_aware = true,
     tool_calls = ["proxmox.guest.label.audit"]
 )]
