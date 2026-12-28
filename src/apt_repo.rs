@@ -69,7 +69,7 @@ fn parse_output(stdout: &str, dry_run: bool) -> PlexAptRepoRepairOutput {
     domain = "plex",
     verb = "apt_repo_repair",
     role = "admin",
-    execute_gated = false,
+    core_planned = false,
     dry_run_aware = true,
     tool_calls = ["proxmox.guest.label.audit"]
 )]
