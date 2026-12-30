@@ -1,23 +1,9 @@
-//! Plex tool surface.
+//! Plex endpoint registry and server diagnosis.
 //!
-//! Endpoint registry: `plex.{list, detail, create, update, delete}` —
-//! generated wholesale by `endpoint_resource!`. The macro emits the row
-//! struct, db helpers, schema fragment, args/output types, and the five
-//! `#[orca_tool]`-annotated functions in one shot. See
-//! [[feedback-plugin-toolkit-max-power-min-boilerplate]].
-//!
-//! Server diagnosis: `plex.server_info`, `plex.libraries`, and the core
-//! `plex.transcode_health` are hand-written `#[orca_tool]`s that call out over
-//! HTTP through the typed `Client` rather than over the local registry table.
-//!
-//! Endpoint resolution: every diagnosis tool accepts the endpoint *name* and
-//! loads `(base_url, token)` from the toolkit-generated `endpoint_db` at call
-//! time. Per [[project-colocated-api-clients]] + model B (any creds-holder may
-//! execute), the row syncs to every paired peer so any of them can call
-//! `plex.*` against a registered endpoint.
-//!
-//! Imports flow through `plugin_toolkit::prelude::*` only — the plugin treats
-//! the toolkit as the single gateway to the orca system.
+//! Endpoints are typed config reconciled by orca; `#[endpoint_resource]` owns
+//! their table and generates no tools. [`make_client`] resolves a registered
+//! endpoint into a [`Client`]; the functions below are library code with no
+//! tool registration.
 #![allow(clippy::disallowed_types)]
 
 use plugin_toolkit::prelude::*;
@@ -27,13 +13,7 @@ use crate::account::{self, PresenceStatus, ServerPresence};
 use crate::diag::SessionTranscodeHealth;
 use crate::{Client, Config, LibrarySection, ServerInfo};
 
-// ═══════════════════════════════════════════════════════════════════════════
-// plex.{list,detail,create,update,delete} — endpoint registry CRUD.
-// One declaration → five tools, three transports each, schema fragment, db
-// helpers, row struct, args/output types. Power scales with the macro.
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[endpoint_resource(plugin = "plex")]
+#[endpoint_resource(plugin = "plex", skip = "list,detail,create,update,delete")]
 pub struct PlexEndpoint {
     pub name: String,
     pub base_url: String,
@@ -42,9 +22,7 @@ pub struct PlexEndpoint {
     pub enabled: bool,
 }
 
-// ── HTTP client helper ──────────────────────────────────────────────────────
-
-pub(crate) fn make_client(name: &str) -> Result<Client> {
+pub fn make_client(name: &str) -> Result<Client> {
     let row = endpoint_db::get(name)?
         .with_context(|| format!("plex endpoint '{name}' not registered"))?;
     let token = endpoint_token(name)?;
@@ -56,7 +34,7 @@ pub(crate) fn make_client(name: &str) -> Result<Client> {
 /// treats the endpoint's token as the account token. The secret never leaves
 /// this boundary — it is passed straight into the account probe and never
 /// logged or returned.
-pub(crate) fn endpoint_token(name: &str) -> Result<String> {
+pub fn endpoint_token(name: &str) -> Result<String> {
     let row = endpoint_db::get(name)?
         .with_context(|| format!("plex endpoint '{name}' not registered"))?;
     if !row.enabled {
@@ -68,7 +46,7 @@ pub(crate) fn endpoint_token(name: &str) -> Result<String> {
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// plex.discover — SYNTHETIC-PLAYER PRESENCE HEALTH (+ tier-1 self-heal)
+// discover — SYNTHETIC-PLAYER PRESENCE HEALTH (+ tier-1 self-heal)
 //
 // Queries plex.tv for the account's owned servers and reports each one's
 // announce freshness. This is the health check local signals can't provide: a
@@ -107,13 +85,7 @@ pub struct PlexDiscoverReport {
     pub any_stale: bool,
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5b-7eaf-a7a0-3a93ba2d1cc9",
-    domain = "plex",
-    verb = "discover",
-    description = "**Presence health.** Discover the account's owned Plex servers via plex.tv and report each one's announce freshness (`fresh` / `stale` / `unknown`). Detects the \"healthy locally but invisible to players\" failure and, by the act of querying, performs the tier-1 re-announce nudge."
-)]
-async fn plex_discover(args: PlexDiscoverArgs, _ctx: &ToolCtx) -> Result<PlexDiscoverReport> {
+pub async fn plex_discover(args: PlexDiscoverArgs) -> Result<PlexDiscoverReport> {
     let threshold = args
         .threshold_secs
         .unwrap_or(account::DEFAULT_THRESHOLD_SECS);
@@ -145,7 +117,7 @@ async fn plex_discover(args: PlexDiscoverArgs, _ctx: &ToolCtx) -> Result<PlexDis
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// plex.server_info — server name / version / platform
+// server info — server name / version / platform
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -178,21 +150,12 @@ impl From<ServerInfo> for PlexServerInfoOutput {
     }
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5b-798b-b50e-f995ef78e73a",
-    domain = "plex",
-    verb = "server_info",
-    description = "Server name, version, and platform from the Plex root endpoint."
-)]
-async fn plex_server_info(
-    args: PlexServerInfoArgs,
-    _ctx: &ToolCtx,
-) -> Result<PlexServerInfoOutput> {
+pub async fn plex_server_info(args: PlexServerInfoArgs) -> Result<PlexServerInfoOutput> {
     Ok(make_client(&args.endpoint)?.server_info().await?.into())
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// plex.libraries — configured library sections
+// libraries — configured library sections
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -230,13 +193,7 @@ impl From<LibrarySection> for PlexLibrary {
     }
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5b-78b3-88a6-7ebc4d9b4188",
-    domain = "plex",
-    verb = "libraries",
-    description = "Configured library sections on a registered Plex server."
-)]
-async fn plex_libraries(args: PlexLibrariesArgs, _ctx: &ToolCtx) -> Result<PlexLibrariesOutput> {
+pub async fn plex_libraries(args: PlexLibrariesArgs) -> Result<PlexLibrariesOutput> {
     let libraries = make_client(&args.endpoint)?
         .libraries()
         .await?
@@ -247,7 +204,7 @@ async fn plex_libraries(args: PlexLibrariesArgs, _ctx: &ToolCtx) -> Result<PlexL
 }
 
 // ═══════════════════════════════════════════════════════════════════════════
-// plex.transcode_health — CORE DIAGNOSIS
+// transcode health — CORE DIAGNOSIS
 //
 // `GET /status/sessions` → per-session transcode state. A session whose
 // `videoDecision` is `transcode` but whose `transcodeHwFullPipeline` is false
@@ -280,15 +237,8 @@ pub struct PlexTranscodeHealthOutput {
     pub sessions: Vec<SessionTranscodeHealth>,
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5b-73e3-8fdf-fbaaa9b8c4c2",
-    domain = "plex",
-    verb = "transcode_health",
-    description = "**Core diagnosis.** Classify every active Plex session as direct-play, hardware transcode, or software (CPU) fallback, and flag whether hardware acceleration is failing to engage."
-)]
-async fn plex_transcode_health(
+pub async fn plex_transcode_health(
     args: PlexTranscodeHealthArgs,
-    _ctx: &ToolCtx,
 ) -> Result<PlexTranscodeHealthOutput> {
     let sessions = make_client(&args.endpoint)?.transcode_health().await?;
     let session_count = sessions.len();

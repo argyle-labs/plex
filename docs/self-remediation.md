@@ -79,7 +79,7 @@ The plugin never dispatches the runtime change itself; it only *proposes*.
 
 ## How Plex uses it
 
-`plex.diagnose` (extends today's `plex.transcode_health`) emits findings, each
+`plex.diagnose` (extends today's `plex_transcode_health`) emits findings, each
 with the right remediation tier:
 
 | Condition | Detection | Remediation | Tier |

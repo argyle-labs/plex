@@ -817,9 +817,9 @@ fn default_data_dir() -> String {
     DEFAULT_DATA_DIR.to_string()
 }
 
-async fn audit(args: &PlexSecurityAuditArgs) -> Result<PlexSecurityAuditReport> {
+pub async fn audit(args: &PlexSecurityAuditArgs) -> Result<PlexSecurityAuditReport> {
     checked(args.runtime, args.target.as_deref(), &args.data_dir)?;
-    let client = crate::tools::make_client(&args.endpoint)?;
+    let client = crate::endpoint::make_client(&args.endpoint)?;
     let mut findings = Vec::new();
 
     let version = client.identity_version().await.context("read /identity")?;
@@ -944,21 +944,6 @@ async fn audit(args: &PlexSecurityAuditArgs) -> Result<PlexSecurityAuditReport> 
     })
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5b-732c-ad31-c740e686f0db",
-    description = "**Audit a Plex server** for the companion-proxy SSRF / transcoder `dump-yuv` RCE chain: version, suspicious prefs, Codecs directory tampering, log indicators, and remote exposure. Read-only. A payload that reuses a shipped codec name is only caught when a pref references it; mtime outliers alone are warnings because Plex fetches codecs lazily.",
-    domain = "plex",
-    verb = "security_audit",
-    role = "admin",
-    tool_calls = ["proxmox.guest.label.audit"]
-)]
-async fn plex_security_audit(
-    args: PlexSecurityAuditArgs,
-    _ctx: &ToolCtx,
-) -> Result<PlexSecurityAuditReport> {
-    audit(&args).await
-}
-
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 pub struct PlexSecurityHardenArgs {
@@ -1065,24 +1050,12 @@ pub fn remaining_suspects(
         .collect()
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5b-759b-9f74-df4cb9d42a73",
-    description = "**Harden a Plex server** against the companion-proxy SSRF / transcoder `dump-yuv` RCE chain. DESTRUCTIVE: clears malicious Transcoder prefs, moves suspect Codecs files into a root-owned 0700 quarantine dir (regular files chmod 000, symlinks moved as links, never deleted), and can disable remote publishing, kill transcoders and restart Plex. `dryRun` reports the plan without changing anything.",
-    domain = "plex",
-    verb = "security_harden",
-    title = "Harden Plex (destructive)",
-    role = "admin",
-    core_planned = false,
-    dry_run_aware = true,
-    tool_calls = ["proxmox.guest.label.audit"]
-)]
-async fn plex_security_harden(
+pub async fn plex_security_harden(
     args: PlexSecurityHardenArgs,
-    ctx: &ToolCtx,
+    dry_run: bool,
 ) -> Result<PlexSecurityHardenOutput> {
-    let dry_run = ctx.dry_run();
     checked(args.runtime, args.target.as_deref(), &args.data_dir)?;
-    let client = crate::tools::make_client(&args.endpoint)?;
+    let client = crate::endpoint::make_client(&args.endpoint)?;
     let mut errors = Vec::new();
 
     let prefs = client.prefs().await.context("read /:/prefs")?;
@@ -1236,16 +1209,6 @@ async fn plex_security_harden(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lxc_guest_op_callers_declare_the_proxmox_label_audit_tool_call() {
-        use plugin_toolkit::contract::OrcaToolDef;
-        assert_eq!(PlexSecurityAudit::TOOL_CALLS, ["proxmox.guest.label.audit"]);
-        assert_eq!(
-            PlexSecurityHarden::TOOL_CALLS,
-            ["proxmox.guest.label.audit"]
-        );
-    }
 
     fn kv(v: &[(&str, &str)]) -> Vec<(String, String)> {
         v.iter()

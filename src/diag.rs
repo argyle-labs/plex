@@ -1,11 +1,8 @@
-//! Transcode-diagnosis types for `plex.transcode_health`.
+//! Transcode-diagnosis types for [`crate::endpoint::plex_transcode_health`].
 //!
 //! These mirror the slice of Plex's `/status/sessions` `MediaContainer`
-//! the diagnosis needs. They are *not* the progenitor-generated client types:
-//! progenitor's types don't derive `JsonSchema`, so they cannot cross an
-//! `#[orca_tool]` boundary. Modeling the diagnosis surface as its own typed
-//! structs (deriving serde + schemars) is the canonical pattern — the tool
-//! deserializes the upstream `/status/sessions` JSON into these.
+//! the diagnosis needs, as serde + schemars structs the upstream
+//! `/status/sessions` JSON deserializes into.
 //!
 //! ## HW-vs-software signal
 //!
@@ -117,7 +114,8 @@ pub struct RawTranscodeSession {
     pub throttled: Option<bool>,
 }
 
-/// Per-session transcode health, as returned by `plex.transcode_health`.
+/// Per-session transcode health, as returned by
+/// [`crate::endpoint::plex_transcode_health`].
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 #[serde(rename_all = "camelCase")]

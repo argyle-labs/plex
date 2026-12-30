@@ -33,13 +33,13 @@ path = "src/main.rs"
 # plugin-owned runtime deps live here.
 
 [dependencies]
-# The SOLE orca dependency. All macro-emitted paths (`#[orca_tool]`,
-# `endpoint_resource!`, dispatch's `register_op!`) resolve through
+# The SOLE orca dependency. All macro-emitted paths (`endpoint_resource!`,
+# dispatch's `register_op!`) resolve through
 # `::plugin_toolkit::*`, and every orca primitive the plugin source touches
 # (serde / serde_json / schemars / clap / anyhow / thiserror / inventory / db /
 # rusqlite / async-trait / dispatch / contract / derive / macro-runtime / http /
 # time / notifications) is re-exported by the toolkit + its prelude.
-plugin-toolkit = { version = ">=0.2.15", registry = "gitea", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "http"] }
+plugin-toolkit = { git = "https://github.com/argyle-labs/orca", branch = "main", package = "orca-plugin-toolkit", default-features = false, features = ["tools", "db", "http"] }
 
 # serde / serde_json / thiserror: the toolkit's re-exported derives (`Serialize`,
 # `Deserialize`, `Error`) expand to bare `::serde` / `::thiserror` crate-root
@@ -50,7 +50,7 @@ serde_json  = "1"
 thiserror   = "2"
 
 # Async runtime: lifecycle/storage drive `tokio::process::Command` for
-# install/update/backup/restore/restart, so the plugin owns its process-exec dep.
+# install/update/restart, so the plugin owns its process-exec dep.
 tokio       = { version = "1", features = ["macros", "rt-multi-thread", "process"] }
 
 [dev-dependencies]

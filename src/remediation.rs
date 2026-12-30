@@ -1,14 +1,14 @@
 //! Self-heal orchestration — the remediation ladder, composed.
 //!
 //! Ties the two primitives together into one detect→correct action:
-//! - detection lives in [`crate::account`] (`plex.discover` / `probe`),
+//! - detection lives in [`crate::account`] (`probe`),
 //! - the tier-2 restart action lives in [`crate::lifecycle`].
 //!
 //! This module owns only the *policy* that sequences them; it holds no
 //! transport and no process exec of its own. Keeping it separate leaves
 //! `account` pure-detection and `lifecycle` pure-action.
 //!
-//! `plex.heal` is a single-shot ladder for one server:
+//! [`plex_heal`] is a single-shot ladder for one server:
 //!   1. **Tier-1 nudge** — `probe()` queries plex.tv, which re-announces
 //!      presence (observer effect). This alone fixed the 2026-07-22 mimir drift.
 //!   2. **Tier-1 verdict** — read the target server's freshness.
@@ -113,20 +113,13 @@ fn match_target<'a>(servers: &'a [ServerPresence], target: &str) -> Option<&'a S
     })
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5c-7dac-bd18-0dbf9bf052a5",
-    description = "**Self-heal one Plex server.** Runs the ladder: query plex.tv (tier-1 nudge that re-announces presence), read the target's freshness, and — only if it is still `stale` — restart the service in its guest (tier-2). Returns what it found and what it did.",
-    domain = "plex",
-    verb = "heal",
-    tool_calls = ["proxmox.guest.label.audit"]
-)]
-async fn plex_heal(args: PlexHealArgs, _ctx: &ToolCtx) -> Result<PlexHealReport> {
+pub async fn plex_heal(args: PlexHealArgs) -> Result<PlexHealReport> {
     let threshold = args
         .threshold_secs
         .unwrap_or(account::DEFAULT_THRESHOLD_SECS);
 
     // Resolve the token at the boundary; it never leaves this scope.
-    let token = crate::tools::endpoint_token(&args.endpoint)?;
+    let token = crate::endpoint::endpoint_token(&args.endpoint)?;
 
     // Tier 1: the probe itself is the re-announce nudge.
     let servers = account::probe(token, threshold).await?;
@@ -162,12 +155,6 @@ async fn plex_heal(args: PlexHealArgs, _ctx: &ToolCtx) -> Result<PlexHealReport>
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lxc_guest_op_callers_declare_the_proxmox_label_audit_tool_call() {
-        use plugin_toolkit::contract::OrcaToolDef;
-        assert_eq!(PlexHeal::TOOL_CALLS, ["proxmox.guest.label.audit"]);
-    }
 
     fn presence(id: &str, status: PresenceStatus) -> ServerPresence {
         ServerPresence {

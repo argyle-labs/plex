@@ -104,28 +104,25 @@ native install). Stop it, `tar` that directory (exclude the regeneratable BIF
 `Indexes`, `Cache`, and `Logs`), restore by extracting it back. The LXC guide
 includes a ready-made nightly backup timer.
 
-> With orca this is **`plex.backup` / `plex.restore`** — see below.
+> With orca this is **`service.backup` / `service.restore`** — see below.
 
 ---
 
 ## With orca
 
-Unlike the generic `service.*` backends, plex ships its **own typed tool
-surface**, identical across **CLI, MCP, and REST** (generated from one
-`#[orca_tool]` declaration):
+plex registers no operations of its own; orca drives it through generic seams,
+identical across **CLI, MCP, and REST**:
 
-| Tool | What it does |
+| Seam | What plex provides |
 |---|---|
-| `plex.install` / `plex.update` | provision (LXC or Compose) / upgrade by release channel |
-| `plex.backup` / `plex.restore` | config backup + restore (BIF/Cache/Logs excluded) |
-| `plex.list` / `plex.detail` / `plex.create` / `plex.delete` | endpoint registry CRUD |
-| `plex.server_info` | server name / version / platform |
-| `plex.libraries` | configured library sections + paths |
-| `plex.transcode_health` | classify active sessions; flag **software (CPU) fallback** (HW accel not engaging) |
+| `service` | backup + restore of the container `/config` volume (Cache, Codecs, Crash Reports, Logs excluded) |
+| `media` (`served_by`, movies + TV) | reachable URL, library scan (one section or all) |
 
-```sh
-orca plex transcode_health --endpoint media   # is hardware transcode actually engaging?
-```
+Endpoints are typed configuration that orca reconciles: a name, `base_url`, and
+a `token` secret ref. Presence discovery and self-heal, transcode health,
+storage drift repair, security audit/harden, apt-repo repair, and
+install/update/restart are library code that will surface through the
+workload, activity, diagnostics, security, and software-update seams.
 
 ## Guest operations and privileges
 
@@ -135,7 +132,7 @@ Commands inside a Plex guest go through a closed set of named ops, never a raw s
 
 Requirements:
 
-- **Proxmox tag:** every Plex LXC must carry the Proxmox tag `plex` (apply it with `proxmox.guest.label.apply`).
+- **Proxmox tag:** every Plex LXC must carry the Proxmox tag `plex` (apply it through orca's guest-label seam).
   - **Unprivileged side:** the plex plugin checks the tag through the Proxmox API (`proxmox.guest.label.audit` over `tool.call`) before it calls `plugin-apply`.
   - **Privileged side:** the root half runs with a cleared environment and has no capability channel, so it cannot make tool calls and cannot repeat the tag check. Instead it requires the guest to contain `/usr/lib/plexmediaserver/Plex Media Server`. A direct admin `orca admin plugin-apply` call skips the Proxmox tag check; the root side is gated only by that marker and the closed op set.
 - **Plex user, never root:** ops that read or write the Plex data dir (SQL, DB backup, Codecs/Logs listing, log scan) run as the data dir's owner, and a root-owned data dir is refused.
@@ -145,7 +142,7 @@ Requirements:
 
 ## Layout
 
-- `src/` — the orca plugin (the `plex.*` tools above; typed upstream client via `progenitor`).
+- `src/` — the orca plugin (the `service` and `media` facets above, plus the Plex HTTP client).
 - `Dockerfile` + `scripts/` — build the slim image (`install`/`entrypoint`/`backup`/`restore`/`configure`).
 - `examples/` — standalone compose: our image (`docker-compose.yml`) + the upstream image (`docker-compose.upstream.yml`), GPU/tmpfs shown inline as options.
 - `lxc/` — `provision.sh` one-command Proxmox LXC + `plex.conf.example`.

@@ -8,14 +8,14 @@
 //! sidecar the fetch 404s and Plex aborts with *"the transcoder failed to
 //! start up"* — invisible until someone plays a subtitled title.
 //!
-//! Two tools:
-//!   - `plex.storage_check` — **detect.** Reads the live mounts + the DB's
+//! Two entry points, library code with no tool registration:
+//!   - [`check`] — **detect.** Reads the live mounts + the DB's
 //!     authoritative roots (`section_locations`) and samples the rows that do
 //!     NOT live under any authoritative root. Emits typed [`StorageIssue`]s,
 //!     each carrying a suggested [`DriftRewrite`] (`from_root` → `to_root`,
 //!     inferred by aligning trailing path segments against the authoritative
 //!     roots — the same reasoning a human does by eye).
-//!   - `plex.storage_repair` — **remediate.** Dry-run by default. With
+//!   - [`plex_storage_repair`] — **remediate.** Dry-run by default. With
 //!     `apply`, stops Plex, backs up the library DB, applies each planned
 //!     rewrite via `replace()` across the three path-bearing columns, and
 //!     restarts.
@@ -291,7 +291,7 @@ fn sql_escape(s: &str) -> String {
 
 /// Gather the live mounts + authoritative roots + a bounded sample of
 /// offending paths, then classify.
-async fn check(runtime: Runtime, id: &str, data_dir: &str) -> Result<StorageReport> {
+pub async fn check(runtime: Runtime, id: &str, data_dir: &str) -> Result<StorageReport> {
     let guest = Guest::parse(runtime, id)?;
     let mount_targets = match exec(&guest, GuestOp::StorageProbe).await {
         Ok(out) => lines(&out.checked("findmnt").unwrap_or_default()),
@@ -327,43 +327,12 @@ async fn check(runtime: Runtime, id: &str, data_dir: &str) -> Result<StorageRepo
     Ok(classify(roots, mount_targets, &offending))
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// plex.storage_check — DETECT
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "plugin_toolkit::schemars")]
-pub struct PlexStorageCheckArgs {
-    /// Where the instance runs: `lxc` or `docker`.
-    #[arg(long, value_enum, default_value_t = Runtime::Lxc)]
-    #[serde(default)]
-    pub runtime: Runtime,
-    /// LXC vmid or docker container name/id.
-    #[arg(long)]
-    pub target: String,
-    /// Absolute Plex data directory inside the guest; the library DB is fixed beneath it.
-    #[arg(long, default_value_t = default_data_dir())]
-    #[serde(default = "default_data_dir")]
-    pub data_dir: String,
-}
-
 fn default_data_dir() -> String {
     DEFAULT_DATA_DIR.to_string()
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5c-7f9d-94f3-41b657c47fb0",
-    description = "**Detect media-storage problems** on a Plex instance: a library root not backed by a live mount, and per-item / subtitle paths stranded under a retired root. Read-only; each issue carries the rewrite that would fix it.",
-    domain = "plex",
-    verb = "storage_check",
-    tool_calls = ["proxmox.guest.label.audit"]
-)]
-async fn plex_storage_check(args: PlexStorageCheckArgs, _ctx: &ToolCtx) -> Result<StorageReport> {
-    check(args.runtime, &args.target, &args.data_dir).await
-}
-
 // ═══════════════════════════════════════════════════════════════════════════
-// plex.storage_repair — REMEDIATE
+// storage repair — REMEDIATE
 // ═══════════════════════════════════════════════════════════════════════════
 
 #[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
@@ -399,17 +368,7 @@ pub struct PlexStorageRepairOutput {
     pub backup: Option<String>,
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5c-7cd1-822f-09e74eaf0437",
-    description = "**Remediate storage drift.** Recomputes the plan via `storage_check`, then (with `apply`) stops Plex, backs up the library DB, rewrites the three path-bearing columns (`media_parts.file`, `media_streams.url`, `section_locations.root_path`) for each drifted root, and restarts. Dry-run by default.",
-    domain = "plex",
-    verb = "storage_repair",
-    tool_calls = ["proxmox.guest.label.audit"]
-)]
-async fn plex_storage_repair(
-    args: PlexStorageRepairArgs,
-    _ctx: &ToolCtx,
-) -> Result<PlexStorageRepairOutput> {
+pub async fn plex_storage_repair(args: PlexStorageRepairArgs) -> Result<PlexStorageRepairOutput> {
     let report = check(args.runtime, &args.target, &args.data_dir).await?;
     let rewrites: Vec<DriftRewrite> = report
         .issues
@@ -489,13 +448,6 @@ pub(crate) fn repair_sql(rw: &DriftRewrite) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lxc_guest_op_callers_declare_the_proxmox_label_audit_tool_call() {
-        use plugin_toolkit::contract::OrcaToolDef;
-        assert_eq!(PlexStorageCheck::TOOL_CALLS, ["proxmox.guest.label.audit"]);
-        assert_eq!(PlexStorageRepair::TOOL_CALLS, ["proxmox.guest.label.audit"]);
-    }
 
     fn s(v: &[&str]) -> Vec<String> {
         v.iter().map(|x| (*x).to_string()).collect()

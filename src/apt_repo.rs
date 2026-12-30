@@ -63,22 +63,11 @@ fn parse_output(stdout: &str, dry_run: bool) -> PlexAptRepoRepairOutput {
     }
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5b-70c1-a254-3d0de3ee8061",
-    description = "**Repair the Plex apt source** in its guest: removes stale `downloads.plex.tv` sources and the old keyring, installs the v2 key, and writes the canonical `repo.plex.tv` source. Idempotent; `dryRun` lists the actions without applying.",
-    domain = "plex",
-    verb = "apt_repo_repair",
-    role = "admin",
-    core_planned = false,
-    dry_run_aware = true,
-    tool_calls = ["proxmox.guest.label.audit"]
-)]
-async fn plex_apt_repo_repair(
+pub async fn plex_apt_repo_repair(
     args: PlexAptRepoRepairArgs,
-    ctx: &ToolCtx,
+    dry_run: bool,
 ) -> Result<PlexAptRepoRepairOutput> {
     let guest = Guest::parse(args.runtime, &args.target)?;
-    let dry_run = ctx.dry_run();
     let stdout = repair(&guest, dry_run).await?;
     Ok(parse_output(&stdout, dry_run))
 }
@@ -86,12 +75,6 @@ async fn plex_apt_repo_repair(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn lxc_guest_op_callers_declare_the_proxmox_label_audit_tool_call() {
-        use plugin_toolkit::contract::OrcaToolDef;
-        assert_eq!(PlexAptRepoRepair::TOOL_CALLS, ["proxmox.guest.label.audit"]);
-    }
 
     #[test]
     fn targets_reject_option_injection() {
