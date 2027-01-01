@@ -5,7 +5,7 @@ use plugin_toolkit::privileged::{self, PrivilegedOps, ORCA_BIN_ENV};
 use tokio::process::Command;
 
 use crate::apt_repo::{valid_target, SCRIPT};
-use crate::lifecycle::Runtime;
+use crate::instance::Runtime;
 use crate::security::{safe_codec_path, scrub_tokens, valid_data_dir, GREP_PATTERNS};
 use crate::storage::{not_under_clause, repair_sql, DriftRewrite};
 

@@ -1,20 +1,10 @@
-//! plex.tv transport — hand-written client + raw wire types.
-//!
-//! Mirrors the server-local `crate::Client`, but targets the plex.tv account
-//! API rather than a specific server. `GET /api/v2/resources` returns a JSON
-//! array of the account's resources; `owned` + `lastSeenAt` are the fields the
-//! presence probe is built on. Nothing here crosses an `#[orca_tool]` boundary
-//! — these are serde-only transport types.
 #![allow(clippy::disallowed_types)]
 
 use crate::PlexError;
 use plugin_toolkit::http::{Client as HttpClient, HttpError, Response};
 
-/// A stable client identifier so plex.tv attributes the announce consistently.
 const CLIENT_IDENTIFIER: &str = "orca-plex-plugin";
 
-/// One resource row from `/api/v2/resources`. Serde-only; normalized into the
-/// schema-facing `ServerPresence` by the orchestration layer.
 #[derive(Debug, Clone, plugin_toolkit::serde::Deserialize)]
 #[serde(crate = "plugin_toolkit::serde")]
 pub struct RawResource {
@@ -48,7 +38,6 @@ impl PlexTvClient {
         }
     }
 
-    /// Override the base URL — test seam for pointing at a mock plex.tv.
     pub fn with_base(token: impl Into<String>, base_url: impl Into<String>) -> Self {
         Self {
             token: token.into(),
@@ -57,9 +46,6 @@ impl PlexTvClient {
         }
     }
 
-    /// Enumerate the account's resources. This *is* the re-announce nudge — the
-    /// call itself refreshes presence on plex.tv (tier-1 self-heal, observer
-    /// effect from the mimir incident).
     pub async fn resources(&self) -> Result<Vec<RawResource>, PlexError> {
         let resp = self.authed_get("/api/v2/resources?includeHttps=1").await?;
         resp.json::<Vec<RawResource>>().map_err(PlexError::Http)
@@ -80,12 +66,6 @@ impl PlexTvClient {
     }
 }
 
-// ── timestamp normalization ─────────────────────────────────────────────────
-// plex.tv has, across API generations, encoded `lastSeenAt` as an epoch integer,
-// a numeric string, or an ISO-8601 datetime. Accept all three and normalize to
-// epoch seconds so age math is a plain subtraction — and so no date-parsing
-// crate is pulled in.
-
 fn de_opt_epoch<'de, D>(de: D) -> std::result::Result<Option<i64>, D::Error>
 where
     D: plugin_toolkit::serde::Deserializer<'de>,
@@ -99,9 +79,6 @@ fn epoch_from_value(v: plugin_toolkit::serde_json::Value) -> Option<i64> {
     use plugin_toolkit::serde_json::Value;
     match v {
         Value::Number(n) => n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)),
-        // Numeric string → epoch directly; otherwise treat as RFC3339/ISO-8601
-        // and normalize through orca core's datetime seam. No hand-rolled date
-        // math, no direct `chrono` — per the plugin-toolkit-only rule.
         Value::String(s) => s.parse::<i64>().ok().or_else(|| {
             plugin_toolkit::time::Timestamp::parse_rfc3339(&s)
                 .ok()
@@ -123,7 +100,6 @@ mod tests {
         use serde_json::json;
         assert_eq!(epoch_from_value(json!(1_700_000_000)), Some(1_700_000_000));
         assert_eq!(epoch_from_value(json!("1700000000")), Some(1_700_000_000));
-        // 2023-11-14T22:13:20Z == 1_700_000_000
         assert_eq!(
             epoch_from_value(json!("2023-11-14T22:13:20Z")),
             Some(1_700_000_000)
@@ -154,7 +130,6 @@ mod tests {
         assert_eq!(raws[0].name.as_deref(), Some("mimir"));
         assert_eq!(raws[0].last_seen_at, Some(1_700_000_000));
         assert!(raws[0].owned);
-        // ISO form on the second row normalized to the same epoch.
         assert_eq!(raws[1].last_seen_at, Some(1_700_000_000));
     }
 }

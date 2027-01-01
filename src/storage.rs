@@ -1,101 +1,48 @@
-//! Plex storage drift detection + remediation.
-//!
-//! The failure this module owns: Plex keeps `section_locations.root_path`
-//! current when a library's mount path changes, but the per-item paths in
-//! `media_parts.file` and the external-subtitle URLs in `media_streams.url`
-//! can be left pointing at a **retired root** (e.g. `/data/movies` after the
-//! media mount moved to `/mnt/data/media`). When playback needs a drifted
-//! sidecar the fetch 404s and Plex aborts with *"the transcoder failed to
-//! start up"* — invisible until someone plays a subtitled title.
-//!
-//! Two tools:
-//!   - `plex.storage_check` — **detect.** Reads the live mounts + the DB's
-//!     authoritative roots (`section_locations`) and samples the rows that do
-//!     NOT live under any authoritative root. Emits typed [`StorageIssue`]s,
-//!     each carrying a suggested [`DriftRewrite`] (`from_root` → `to_root`,
-//!     inferred by aligning trailing path segments against the authoritative
-//!     roots — the same reasoning a human does by eye).
-//!   - `plex.storage_repair` — **remediate.** Dry-run by default. With
-//!     `apply`, stops Plex, backs up the library DB, applies each planned
-//!     rewrite via `replace()` across the three path-bearing columns, and
-//!     restarts.
-//!
-//! The classifier ([`plan_rewrites`], [`classify`]) is pure and unit-tested;
-//! the exec wrappers drive `pct exec` / `docker exec` and the bundled
-//! `Plex SQLite` binary and hold no logic worth a container to test.
 #![allow(clippy::disallowed_types)]
 
 use plugin_toolkit::prelude::*;
 
 use crate::guest_exec::{exec, Guest, GuestOp, PlexDb, ServiceAction, SqlQuery};
-use crate::lifecycle::Runtime;
+use crate::instance;
 
-const DEFAULT_DATA_DIR: &str =
-    "/var/lib/plexmediaserver/Library/Application Support/Plex Media Server";
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Pure classifier
-// ═══════════════════════════════════════════════════════════════════════════
-
-/// A planned prefix rewrite: every stored path under `from_root` should move
-/// to `to_root`. `occurrences` is the number of sampled offending paths that
-/// resolved to this mapping (a lower bound on affected rows, for reporting).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 #[serde(rename_all = "camelCase")]
 pub struct DriftRewrite {
-    /// Retired root currently baked into stored paths, e.g. `/data`.
     pub from_root: String,
-    /// Live root the authoritative library location resolves under, e.g.
-    /// `/mnt/data/media`.
     pub to_root: String,
-    /// How many sampled offending paths mapped to this rewrite.
     pub occurrences: u64,
 }
 
-/// Severity of a storage issue.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 #[serde(rename_all = "lowercase")]
 pub enum Severity {
-    /// Playback-breaking (drifted paths / missing media mount).
     Critical,
-    /// Degraded but not blocking.
     Warning,
 }
 
-/// One detected storage problem plus the action that would fix it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 #[serde(rename_all = "camelCase")]
 pub struct StorageIssue {
-    /// Stable machine kind, e.g. `path_drift` / `mount_missing`.
     pub kind: String,
-    /// Severity for triage.
     pub severity: Severity,
-    /// Human-readable explanation.
     pub detail: String,
-    /// The prefix rewrite that resolves a `path_drift` issue, when applicable.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub rewrite: Option<DriftRewrite>,
 }
 
-/// Full detect report for one instance.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 #[serde(rename_all = "camelCase")]
 pub struct StorageReport {
-    /// True when no issues were found.
     pub healthy: bool,
-    /// Authoritative library roots as Plex records them.
     pub library_roots: Vec<String>,
-    /// Live mount targets observed inside the container.
     pub mount_targets: Vec<String>,
-    /// Everything wrong, each with its remediation.
     pub issues: Vec<StorageIssue>,
 }
 
-/// Split an absolute path into its non-empty segments.
 fn segments(path: &str) -> Vec<&str> {
     path.trim_start_matches("file://")
         .split('/')
@@ -103,37 +50,21 @@ fn segments(path: &str) -> Vec<&str> {
         .collect()
 }
 
-/// True when `path` is `root` itself or lives beneath it (segment-aligned, so
-/// `/mnt/data` does not match `/mnt/database`).
 fn is_under(path: &str, root: &str) -> bool {
     let (p, r) = (segments(path), segments(root));
     r.len() <= p.len() && p[..r.len()] == r[..]
 }
 
-/// Infer the `from_root → to_root` rewrite for a single offending path.
-///
-/// An authoritative library root ends at its library folder
-/// (`/mnt/data/media/movies`); an offending item path continues *past* that
-/// folder (`/data/movies/Film/f.mkv`). So the shared token is the
-/// authoritative root's **last segment** (`movies`), which appears mid-path in
-/// the offending path. Split the offending path there: everything before is the
-/// retired `from_root` (`/data`); the authoritative root minus its last segment
-/// is the live `to_root` (`/mnt/data/media`).
-///
-/// When several authoritative roots match, prefer the shallowest split (the
-/// most-general retired root). Returns `None` when nothing aligns, the split
-/// would leave an empty `from_root` (offending starts at the library folder —
-/// too broad to map), or the roots already match.
 fn infer_rewrite(offending: &str, authoritative: &[String]) -> Option<(String, String)> {
     let off = segments(offending);
-    let mut best: Option<(usize, String)> = None; // (split index, to_root)
+    let mut best: Option<(usize, String)> = None;
     for a in authoritative {
         let a_segs = segments(a);
         let Some((last, prefix)) = a_segs.split_last() else {
             continue;
         };
         if prefix.is_empty() {
-            continue; // authoritative root has no parent dir to map onto
+            continue;
         }
         let Some(i) = off.iter().position(|s| s == last) else {
             continue;
@@ -153,10 +84,6 @@ fn infer_rewrite(offending: &str, authoritative: &[String]) -> Option<(String, S
     Some((from_root, to_root))
 }
 
-/// Plan the set of distinct prefix rewrites for a batch of offending paths.
-/// Deduplicated by `(from_root, to_root)`, summing occurrences, sorted for a
-/// stable report/repair order (longest `from_root` first so a shorter,
-/// more-general rewrite can never shadow a specific one).
 pub fn plan_rewrites(offending: &[String], authoritative: &[String]) -> Vec<DriftRewrite> {
     let mut acc: Vec<DriftRewrite> = Vec::new();
     for path in offending {
@@ -185,8 +112,6 @@ pub fn plan_rewrites(offending: &[String], authoritative: &[String]) -> Vec<Drif
     acc
 }
 
-/// Build the full report from gathered facts. Pure — the exec layer feeds it
-/// the observed mounts, authoritative roots, and a sample of offending paths.
 pub fn classify(
     library_roots: Vec<String>,
     mount_targets: Vec<String>,
@@ -194,8 +119,6 @@ pub fn classify(
 ) -> StorageReport {
     let mut issues = Vec::new();
 
-    // A library root that isn't backed by any live mount = the media mount is
-    // missing / not mounted where Plex expects it.
     for root in &library_roots {
         if !mount_targets.iter().any(|m| is_under(root, m)) {
             issues.push(StorageIssue {
@@ -214,7 +137,6 @@ pub fn classify(
         }
     }
 
-    // Rows stored under a retired root ⇒ path drift, one issue per rewrite.
     for rw in plan_rewrites(offending_sample, &library_roots) {
         issues.push(StorageIssue {
             kind: "path_drift".to_string(),
@@ -234,10 +156,6 @@ pub fn classify(
         issues,
     }
 }
-
-// ═══════════════════════════════════════════════════════════════════════════
-// Exec layer
-// ═══════════════════════════════════════════════════════════════════════════
 
 pub(crate) async fn service(guest: &Guest, action: ServiceAction) -> Result<()> {
     exec(guest, GuestOp::Service { action })
@@ -259,7 +177,6 @@ async fn plex_sql(guest: &Guest, data_dir: &str, query: SqlQuery) -> Result<Stri
     .checked("Plex SQLite")
 }
 
-/// Non-empty, de-duplicated lines from a guest command's stdout.
 fn lines(out: &str) -> Vec<String> {
     let mut seen = Vec::new();
     for l in out.lines().map(str::trim).filter(|l| !l.is_empty()) {
@@ -270,9 +187,6 @@ fn lines(out: &str) -> Vec<String> {
     seen
 }
 
-/// Build a literal-prefix guard excluding rows under any authoritative root.
-/// `col` is the column; `prefix` is prepended to each root (empty for
-/// `media_parts.file`, `file://` for the scheme-carrying `media_streams.url`).
 pub(crate) fn not_under_clause(col: &str, roots: &[String], prefix: &str) -> String {
     roots
         .iter()
@@ -284,27 +198,23 @@ pub(crate) fn not_under_clause(col: &str, roots: &[String], prefix: &str) -> Str
         .join(" AND ")
 }
 
-/// Escape single quotes for a SQL string literal.
 fn sql_escape(s: &str) -> String {
     s.replace('\'', "''")
 }
 
-/// Gather the live mounts + authoritative roots + a bounded sample of
-/// offending paths, then classify.
-async fn check(runtime: Runtime, id: &str, data_dir: &str) -> Result<StorageReport> {
-    let guest = Guest::parse(runtime, id)?;
-    let mount_targets = match exec(&guest, GuestOp::StorageProbe).await {
+pub(crate) async fn check(guest: &Guest, data_dir: &str) -> Result<StorageReport> {
+    let mount_targets = match exec(guest, GuestOp::StorageProbe).await {
         Ok(out) => lines(&out.checked("findmnt").unwrap_or_default()),
         Err(_) => Vec::new(),
     };
 
-    let roots = lines(&plex_sql(&guest, data_dir, SqlQuery::LibraryRoots).await?);
+    let roots = lines(&plex_sql(guest, data_dir, SqlQuery::LibraryRoots).await?);
 
     let mut offending = Vec::new();
     if !roots.is_empty() {
         offending.extend(lines(
             &plex_sql(
-                &guest,
+                guest,
                 data_dir,
                 SqlQuery::OffendingParts {
                     roots: roots.clone(),
@@ -314,7 +224,7 @@ async fn check(runtime: Runtime, id: &str, data_dir: &str) -> Result<StorageRepo
         ));
         offending.extend(lines(
             &plex_sql(
-                &guest,
+                guest,
                 data_dir,
                 SqlQuery::OffendingStreams {
                     roots: roots.clone(),
@@ -327,106 +237,52 @@ async fn check(runtime: Runtime, id: &str, data_dir: &str) -> Result<StorageRepo
     Ok(classify(roots, mount_targets, &offending))
 }
 
-// ═══════════════════════════════════════════════════════════════════════════
-// plex.storage_check — DETECT
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "plugin_toolkit::schemars")]
-pub struct PlexStorageCheckArgs {
-    /// Where the instance runs: `lxc` or `docker`.
-    #[arg(long, value_enum, default_value_t = Runtime::Lxc)]
-    #[serde(default)]
-    pub runtime: Runtime,
-    /// LXC vmid or docker container name/id.
-    #[arg(long)]
-    pub target: String,
-    /// Absolute Plex data directory inside the guest; the library DB is fixed beneath it.
-    #[arg(long, default_value_t = default_data_dir())]
-    #[serde(default = "default_data_dir")]
-    pub data_dir: String,
-}
-
-fn default_data_dir() -> String {
-    DEFAULT_DATA_DIR.to_string()
-}
-
-#[orca_tool(
-    id = "01a267c1-ed5c-7f9d-94f3-41b657c47fb0",
-    description = "**Detect media-storage problems** on a Plex instance: a library root not backed by a live mount, and per-item / subtitle paths stranded under a retired root. Read-only; each issue carries the rewrite that would fix it.",
-    domain = "plex",
-    verb = "storage_check",
-    tool_calls = ["proxmox.guest.label.audit"]
-)]
-async fn plex_storage_check(args: PlexStorageCheckArgs, _ctx: &ToolCtx) -> Result<StorageReport> {
-    check(args.runtime, &args.target, &args.data_dir).await
-}
-
-// ═══════════════════════════════════════════════════════════════════════════
-// plex.storage_repair — REMEDIATE
-// ═══════════════════════════════════════════════════════════════════════════
-
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca::object(args)]
 pub struct PlexStorageRepairArgs {
-    /// Where the instance runs: `lxc` or `docker`.
-    #[arg(long, value_enum, default_value_t = Runtime::Lxc)]
-    #[serde(default)]
-    pub runtime: Runtime,
-    /// LXC vmid or docker container name/id.
-    #[arg(long)]
-    pub target: String,
-    /// Absolute Plex data directory inside the guest; the library DB is fixed beneath it.
-    #[arg(long, default_value_t = default_data_dir())]
-    #[serde(default = "default_data_dir")]
-    pub data_dir: String,
-    /// Apply the fixes. Without this the tool only reports the plan (dry-run).
-    #[arg(long)]
-    #[serde(default)]
-    pub apply: bool,
+    pub instance: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 #[serde(rename_all = "camelCase")]
 pub struct PlexStorageRepairOutput {
-    /// True when the rewrites were applied; false for a dry-run.
     pub applied: bool,
-    /// The rewrites that were (or would be) applied.
     pub rewrites: Vec<DriftRewrite>,
-    /// Backup DB path written before applying (apply only).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub backup: Option<String>,
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a267c1-ed5c-7cd1-822f-09e74eaf0437",
     description = "**Remediate storage drift.** Recomputes the plan via `storage_check`, then (with `apply`) stops Plex, backs up the library DB, rewrites the three path-bearing columns (`media_parts.file`, `media_streams.url`, `section_locations.root_path`) for each drifted root, and restarts. Dry-run by default.",
     domain = "plex",
     verb = "storage_repair",
+    role = "admin",
+    core_planned = false,
+    dry_run_aware = true,
     tool_calls = ["proxmox.guest.label.audit"]
 )]
 async fn plex_storage_repair(
     args: PlexStorageRepairArgs,
-    _ctx: &ToolCtx,
+    ctx: &ToolCtx,
 ) -> Result<PlexStorageRepairOutput> {
-    let report = check(args.runtime, &args.target, &args.data_dir).await?;
+    let plex = instance::named(&args.instance)?;
+    let guest = plex.require_guest()?;
+    let data_dir = plex.data_dir();
+    let report = check(&guest, data_dir).await?;
     let rewrites: Vec<DriftRewrite> = report
         .issues
         .into_iter()
         .filter_map(|i| i.rewrite)
         .collect();
 
-    if !args.apply || rewrites.is_empty() {
+    if ctx.dry_run() || rewrites.is_empty() {
         return Ok(PlexStorageRepairOutput {
             applied: false,
             rewrites,
             backup: None,
         });
     }
-
-    let guest = Guest::parse(args.runtime, &args.target)?;
-    let data_dir = args.data_dir.as_str();
 
     service(&guest, ServiceAction::Stop).await?;
 
@@ -455,7 +311,6 @@ async fn plex_storage_repair(
         .with_context(|| format!("apply rewrite {} -> {}", rw.from_root, rw.to_root))?;
     }
 
-    // Restart.
     service(&guest, ServiceAction::Start).await?;
 
     Ok(PlexStorageRepairOutput {
@@ -465,9 +320,6 @@ async fn plex_storage_repair(
     })
 }
 
-/// The `UPDATE ... replace()` batch for one rewrite, across all three
-/// path-bearing columns. Rows are guarded by a leading `LIKE` so `to_root`
-/// (which never shares `from_root`'s leading string) can't be re-matched.
 pub(crate) fn repair_sql(rw: &DriftRewrite) -> String {
     let (from, to) = (sql_escape(&rw.from_root), sql_escape(&rw.to_root));
     [
@@ -493,7 +345,6 @@ mod tests {
     #[test]
     fn lxc_guest_op_callers_declare_the_proxmox_label_audit_tool_call() {
         use plugin_toolkit::contract::OrcaToolDef;
-        assert_eq!(PlexStorageCheck::TOOL_CALLS, ["proxmox.guest.label.audit"]);
         assert_eq!(PlexStorageRepair::TOOL_CALLS, ["proxmox.guest.label.audit"]);
     }
 
@@ -511,7 +362,6 @@ mod tests {
 
     #[test]
     fn infers_legacy_data_root() {
-        // The mimir case: stored under /data, authoritative at /mnt/data/media.
         let auth = s(&["/mnt/data/media/movies", "/mnt/data/media/tv"]);
         let got = infer_rewrite("/data/movies/Film/f.mkv", &auth);
         assert_eq!(got, Some(("/data".into(), "/mnt/data/media".into())));
@@ -526,8 +376,6 @@ mod tests {
 
     #[test]
     fn infers_doubled_media_root() {
-        // The njord case: stored under /mnt/media/media, authoritative moved to
-        // /mnt/data/media.
         let auth = s(&["/mnt/data/media/movies"]);
         let got = infer_rewrite("/mnt/media/media/movies/F/f.mkv", &auth);
         assert_eq!(
@@ -544,8 +392,6 @@ mod tests {
 
     #[test]
     fn no_rewrite_when_offending_starts_at_library_folder() {
-        // Offending path begins with the library folder itself, so the retired
-        // root would be empty ("/") — too broad to map. Refuse.
         let auth = s(&["/mnt/data/media/movies"]);
         assert_eq!(infer_rewrite("/movies/Film/f.mkv", &auth), None);
     }
@@ -588,7 +434,6 @@ mod tests {
 
     #[test]
     fn classify_flags_missing_mount_when_root_unbacked() {
-        // Library root present but nothing mounted under it.
         let report = classify(s(&["/mnt/data/media/movies"]), s(&["/mnt/backups"]), &[]);
         assert!(!report.healthy);
         assert_eq!(report.issues.len(), 1);

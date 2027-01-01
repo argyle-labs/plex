@@ -3,20 +3,13 @@
 use plugin_toolkit::prelude::*;
 
 use crate::guest_exec::{exec, Guest, GuestOp};
-use crate::lifecycle::Runtime;
+use crate::instance::{self, Runtime};
 
 pub(crate) const SCRIPT: &str = include_str!("../scripts/apt-repo.sh");
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca::object(args)]
 pub struct PlexAptRepoRepairArgs {
-    /// Where the instance runs: `lxc` or `docker`.
-    #[arg(long, value_enum, default_value_t = Runtime::Lxc)]
-    #[serde(default)]
-    pub runtime: Runtime,
-    /// LXC vmid or docker container name/id.
-    #[arg(long)]
-    pub target: String,
+    pub instance: String,
 }
 
 #[derive(Serialize, Deserialize, JsonSchema, Debug, PartialEq)]
@@ -63,7 +56,7 @@ fn parse_output(stdout: &str, dry_run: bool) -> PlexAptRepoRepairOutput {
     }
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a267c1-ed5b-70c1-a254-3d0de3ee8061",
     description = "**Repair the Plex apt source** in its guest: removes stale `downloads.plex.tv` sources and the old keyring, installs the v2 key, and writes the canonical `repo.plex.tv` source. Idempotent; `dryRun` lists the actions without applying.",
     domain = "plex",
@@ -77,7 +70,7 @@ async fn plex_apt_repo_repair(
     args: PlexAptRepoRepairArgs,
     ctx: &ToolCtx,
 ) -> Result<PlexAptRepoRepairOutput> {
-    let guest = Guest::parse(args.runtime, &args.target)?;
+    let guest = instance::named(&args.instance)?.require_guest()?;
     let dry_run = ctx.dry_run();
     let stdout = repair(&guest, dry_run).await?;
     Ok(parse_output(&stdout, dry_run))

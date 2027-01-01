@@ -1,18 +1,20 @@
-//! Dynamic (subprocess) entrypoint for the plex plugin.
-//!
-//! Pure tool-surface plugin built on the typed [`Plugin`] builder. The plugin is
-//! a `[[bin]]`, owns no runtime, and reaches orca only through the socket.
-//!
-//! `use plex as _;` force-links this plugin's own lib crate so its `#[orca_tool]`
-//! inventory survives linking — without it the `[[bin]]` references nothing in the
-//! rlib and the linker drops every tool (this is what the macro's `link:` did).
 plugin_toolkit::instrument::bootstrap!();
-use plex as _;
-use plugin_toolkit::plugin::Plugin;
+use plugin_toolkit::media::MediaType;
+use plugin_toolkit::plugin::PluginServer;
+use plex::media::PlexMedia;
 
 fn main() -> plugin_toolkit::anyhow::Result<()> {
     if plugin_toolkit::privileged::requested() {
         plex::guest_exec::privileged_ops().serve_stdin();
     }
-    Plugin::named("plex").tools(["plex."]).serve()
+    PluginServer::named("plex", plugin_toolkit::plugin_version!())
+        .tools(["plex."])
+        .tool_calls(&["proxmox.guest.label.audit"])
+        .instance_config::<plex::instance::PlexInstance>()
+        .service(plex::service::PlexService)
+        .media(PlexMedia(MediaType::Movies))
+        .media(PlexMedia(MediaType::Tv))
+        .media(PlexMedia(MediaType::Music))
+        .diagnostics(plex::diagnostics::PlexDiagnostics)
+        .serve()
 }

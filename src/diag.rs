@@ -1,31 +1,6 @@
-//! Transcode-diagnosis types for `plex.transcode_health`.
-//!
-//! These mirror the slice of Plex's `/status/sessions` `MediaContainer`
-//! the diagnosis needs. They are *not* the progenitor-generated client types:
-//! progenitor's types don't derive `JsonSchema`, so they cannot cross an
-//! `#[orca_tool]` boundary. Modeling the diagnosis surface as its own typed
-//! structs (deriving serde + schemars) is the canonical pattern — the tool
-//! deserializes the upstream `/status/sessions` JSON into these.
-//!
-//! ## HW-vs-software signal
-//!
-//! Plex reports transcode hardware state per active session on the embedded
-//! `TranscodeSession`:
-//!   - `transcodeHwFullPipeline` — true only when BOTH decode and encode run
-//!     on hardware (the fully-offloaded path). This is the authoritative
-//!     "real HW transcode" flag.
-//!   - `transcodeHwDecoding` / `transcodeHwEncoding` — per-stage HW state.
-//!     The vendored spec (`info.version` 1.1.1) only models
-//!     `transcodeHwFullPipeline` + `transcodeHwRequested`, but live servers
-//!     emit the per-stage flags too, so they are modeled `#[serde(default)]`
-//!     and surfaced when present.
-//!   - `videoDecision` — `transcode` / `copy` / `directplay`. A `transcode`
-//!     decision with no hardware pipeline is a SOFTWARE (CPU) transcode — the
-//!     condition operators chase.
 
 use plugin_toolkit::prelude::*;
 
-/// The `/status/sessions` envelope: `{ "MediaContainer": { "Metadata": [...] } }`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct SessionsEnvelope {
     #[serde(rename = "MediaContainer", default)]
@@ -40,7 +15,6 @@ pub struct RawMediaContainer {
     pub metadata: Vec<RawSessionItem>,
 }
 
-/// One now-playing item in `/status/sessions`, narrowed to transcode fields.
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawSessionItem {
     #[serde(rename = "sessionKey", default)]
@@ -73,7 +47,6 @@ pub struct RawPlayer {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawMedia {
-    /// Per-`Media` decision Plex sometimes attaches; usually carried on `Part`.
     #[serde(rename = "videoDecision", default)]
     pub video_decision: Option<String>,
     #[serde(rename = "Part", default)]
@@ -90,7 +63,6 @@ pub struct RawPart {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct RawStream {
-    /// `1` = video, `2` = audio, `3` = subtitle.
     #[serde(rename = "streamType", default)]
     pub stream_type: Option<i64>,
     #[serde(rename = "decision", default)]
@@ -117,45 +89,26 @@ pub struct RawTranscodeSession {
     pub throttled: Option<bool>,
 }
 
-/// Per-session transcode health, as returned by `plex.transcode_health`.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[schemars(crate = "plugin_toolkit::schemars")]
 #[serde(rename_all = "camelCase")]
 pub struct SessionTranscodeHealth {
-    /// Plex session key, if reported.
     pub session_key: Option<String>,
-    /// Title currently playing.
     pub title: Option<String>,
-    /// Streaming user.
     pub user: Option<String>,
-    /// Player / device name.
     pub player: Option<String>,
-    /// Player product (app).
     pub product: Option<String>,
-    /// True when this session has an active `TranscodeSession` (transcoding).
     pub is_transcoding: bool,
-    /// Plex's video decision (`transcode` / `copy` / `directplay`).
     pub video_decision: Option<String>,
-    /// Plex's audio decision.
     pub audio_decision: Option<String>,
-    /// True only when the full decode+encode pipeline ran on hardware.
     pub transcode_hw_full_pipeline: bool,
-    /// True when HW was requested for this transcode.
     pub transcode_hw_requested: bool,
-    /// Per-stage HW decode flag, when the server reports it.
     pub transcode_hw_decoding: Option<String>,
-    /// Per-stage HW encode flag, when the server reports it.
     pub transcode_hw_encoding: Option<String>,
-    /// **Core flag.** True when the video is being transcoded on the CPU
-    /// (software fallback) instead of through the hardware pipeline.
     pub software_fallback: bool,
 }
 
 impl SessionTranscodeHealth {
-    /// Classify one `/status/sessions` item. A session with no
-    /// `TranscodeSession` is direct-playing (not transcoding, no fallback). A
-    /// transcoding session whose video is decided `transcode` but whose
-    /// hardware pipeline is not fully engaged is a software fallback.
     pub fn from_raw(item: RawSessionItem) -> Self {
         let user = item.user.and_then(|u| u.title);
         let (player, product) = item
@@ -163,8 +116,6 @@ impl SessionTranscodeHealth {
             .map(|p| (p.title, p.product))
             .unwrap_or((None, None));
 
-        // The video decision can live on the TranscodeSession, the Media node,
-        // or the video Stream's `decision`. Prefer the most authoritative.
         let stream_video_decision = item.media.iter().find_map(|m| {
             m.part.iter().find_map(|p| {
                 p.stream
@@ -201,8 +152,6 @@ impl SessionTranscodeHealth {
                 let video_is_transcode = video_decision
                     .as_deref()
                     .is_some_and(|d| d.eq_ignore_ascii_case("transcode"));
-                // Software fallback: the video stream is being transcoded but
-                // the full hardware pipeline did not engage.
                 let software_fallback = video_is_transcode && !full_pipeline;
                 Self {
                     session_key: item.session_key,
@@ -275,7 +224,6 @@ mod tests {
 
     #[test]
     fn copy_video_decision_is_not_fallback() {
-        // Audio-only transcode (video copied) is not a CPU video transcode.
         let h = SessionTranscodeHealth::from_raw(item(Some(ts("copy", false))));
         assert!(h.is_transcoding);
         assert!(!h.software_fallback);

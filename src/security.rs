@@ -2,13 +2,12 @@
 
 use crate::apt_repo::valid_target;
 use crate::guest_exec::{exec, quarantine_dir, Guest, GuestOp};
-use crate::lifecycle::{self, PlexRestartArgs, Runtime};
+use crate::instance::{self, Plex, Runtime};
+use crate::storage::service;
+use crate::guest_exec::ServiceAction;
 use plugin_toolkit::prelude::*;
 
 pub const MIN_PATCHED_VERSION: &str = "1.42.2.10157";
-
-const DEFAULT_DATA_DIR: &str =
-    "/var/lib/plexmediaserver/Library/Application Support/Plex Media Server";
 
 const MTIME_OUTLIER_SECS: f64 = 86_400.0;
 
@@ -790,36 +789,10 @@ fn checked(runtime: Runtime, target: Option<&str>, data_dir: &str) -> Result<()>
     Ok(())
 }
 
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "plugin_toolkit::schemars")]
-pub struct PlexSecurityAuditArgs {
-    /// Registered Plex endpoint to query over HTTP.
-    pub endpoint: String,
-    /// Where the instance runs: `lxc` or `docker`.
-    #[arg(long, value_enum, default_value_t = Runtime::Lxc)]
-    #[serde(default)]
-    pub runtime: Runtime,
-    /// LXC vmid or docker container name/id; without it Codecs and log checks are unchecked.
-    #[arg(long)]
-    #[serde(default)]
-    pub target: Option<String>,
-    /// Absolute Plex data directory inside the guest.
-    #[arg(long, default_value_t = default_data_dir())]
-    #[serde(default = "default_data_dir")]
-    pub data_dir: String,
-    /// The server's own IPs; a timeline/subscribe callback to one of them is critical.
-    #[arg(long)]
-    #[serde(default)]
-    pub server_ips: Vec<String>,
-}
-
-fn default_data_dir() -> String {
-    DEFAULT_DATA_DIR.to_string()
-}
-
-async fn audit(args: &PlexSecurityAuditArgs) -> Result<PlexSecurityAuditReport> {
-    checked(args.runtime, args.target.as_deref(), &args.data_dir)?;
-    let client = crate::tools::make_client(&args.endpoint)?;
+pub(crate) async fn audit(plex: &Plex) -> Result<PlexSecurityAuditReport> {
+    let data_dir = plex.data_dir();
+    checked(plex.config.runtime, plex.config.target.as_deref(), data_dir)?;
+    let client = plex.client();
     let mut findings = Vec::new();
 
     let version = client.identity_version().await.context("read /identity")?;
@@ -869,15 +842,14 @@ async fn audit(args: &PlexSecurityAuditArgs) -> Result<PlexSecurityAuditReport> 
 
     let mut codec_suspects = Vec::new();
     let mut log_iocs = Vec::new();
-    match args.target.as_deref() {
+    match plex.guest()? {
         None => {
             findings.push(finding("codecs", Severity::Unchecked, "no target given"));
             findings.push(finding("logs", Severity::Unchecked, "no target given"));
         }
-        Some(t) => {
-            let codecs_dir = format!("{}/Codecs", args.data_dir);
-            let guest = Guest::parse(args.runtime, t)?;
-            match list_codec_entries(&guest, &args.data_dir).await {
+        Some(guest) => {
+            let codecs_dir = format!("{data_dir}/Codecs");
+            match list_codec_entries(&guest, data_dir).await {
                 Ok(entries) => {
                     codec_suspects = classify_codecs(&codecs_dir, &entries, &prefs);
                     for s in &codec_suspects {
@@ -890,7 +862,7 @@ async fn audit(args: &PlexSecurityAuditArgs) -> Result<PlexSecurityAuditReport> 
                 }
                 Err(e) => findings.push(finding("codecs", Severity::Unchecked, format!("{e:#}"))),
             }
-            match scan_logs(&guest, &args.data_dir).await {
+            match scan_logs(&guest, data_dir).await {
                 Ok(Some(scan)) => {
                     if scan.partial {
                         findings.push(finding(
@@ -899,7 +871,7 @@ async fn audit(args: &PlexSecurityAuditArgs) -> Result<PlexSecurityAuditReport> 
                             "some Plex logs were unreadable",
                         ));
                     }
-                    log_iocs = parse_iocs(&scan.output, &args.server_ips);
+                    log_iocs = parse_iocs(&scan.output, &plex.config.server_ips);
                     for sev in [Severity::Critical, Severity::Warning] {
                         let n = log_iocs.iter().filter(|i| i.severity == sev).count();
                         if n > 0 {
@@ -944,49 +916,14 @@ async fn audit(args: &PlexSecurityAuditArgs) -> Result<PlexSecurityAuditReport> 
     })
 }
 
-#[orca_tool(
-    id = "01a267c1-ed5b-732c-ad31-c740e686f0db",
-    description = "**Audit a Plex server** for the companion-proxy SSRF / transcoder `dump-yuv` RCE chain: version, suspicious prefs, Codecs directory tampering, log indicators, and remote exposure. Read-only. A payload that reuses a shipped codec name is only caught when a pref references it; mtime outliers alone are warnings because Plex fetches codecs lazily.",
-    domain = "plex",
-    verb = "security_audit",
-    role = "admin",
-    tool_calls = ["proxmox.guest.label.audit"]
-)]
-async fn plex_security_audit(
-    args: PlexSecurityAuditArgs,
-    _ctx: &ToolCtx,
-) -> Result<PlexSecurityAuditReport> {
-    audit(&args).await
-}
-
-#[derive(clap::Args, Serialize, Deserialize, JsonSchema)]
-#[schemars(crate = "plugin_toolkit::schemars")]
+#[orca::object(args)]
 pub struct PlexSecurityHardenArgs {
-    /// Registered Plex endpoint to query over HTTP.
-    pub endpoint: String,
-    /// Where the instance runs: `lxc` or `docker`.
-    #[arg(long, value_enum, default_value_t = Runtime::Lxc)]
-    #[serde(default)]
-    pub runtime: Runtime,
-    /// LXC vmid or docker container name/id; required for quarantine, kill and restart.
-    #[arg(long)]
-    #[serde(default)]
-    pub target: Option<String>,
-    /// Absolute Plex data directory inside the guest.
-    #[arg(long, default_value_t = default_data_dir())]
-    #[serde(default = "default_data_dir")]
-    pub data_dir: String,
-    /// Also set PublishServerOnPlexOnlineKey=0.
-    #[arg(long)]
-    #[serde(default)]
+    pub instance: String,
+    #[orca(default)]
     pub disable_remote: bool,
-    /// Kill running `Plex Transcoder` processes.
-    #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub kill_transcoders: bool,
-    /// Restart Plex Media Server afterwards.
-    #[arg(long)]
-    #[serde(default)]
+    #[orca(default)]
     pub restart: bool,
 }
 
@@ -1065,7 +1002,7 @@ pub fn remaining_suspects(
         .collect()
 }
 
-#[orca_tool(
+#[orca::tool(
     id = "01a267c1-ed5b-759b-9f74-df4cb9d42a73",
     description = "**Harden a Plex server** against the companion-proxy SSRF / transcoder `dump-yuv` RCE chain. DESTRUCTIVE: clears malicious Transcoder prefs, moves suspect Codecs files into a root-owned 0700 quarantine dir (regular files chmod 000, symlinks moved as links, never deleted), and can disable remote publishing, kill transcoders and restart Plex. `dryRun` reports the plan without changing anything.",
     domain = "plex",
@@ -1081,8 +1018,9 @@ async fn plex_security_harden(
     ctx: &ToolCtx,
 ) -> Result<PlexSecurityHardenOutput> {
     let dry_run = ctx.dry_run();
-    checked(args.runtime, args.target.as_deref(), &args.data_dir)?;
-    let client = crate::tools::make_client(&args.endpoint)?;
+    let plex = instance::named(&args.instance)?;
+    checked(plex.config.runtime, plex.config.target.as_deref(), plex.data_dir())?;
+    let client = plex.client();
     let mut errors = Vec::new();
 
     let prefs = client.prefs().await.context("read /:/prefs")?;
@@ -1111,9 +1049,8 @@ async fn plex_security_harden(
     let mut transcoders_killed = false;
     let mut restarted = false;
     let mut user = None;
-    if let Some(t) = args.target.as_deref() {
-        let guest = Guest::parse(args.runtime, t)?;
-        let data_dir = args.data_dir.trim_end_matches('/');
+    if let Some(guest) = plex.guest()? {
+        let data_dir = plex.data_dir().trim_end_matches('/');
         let codecs_dir = format!("{data_dir}/Codecs");
         match check_data_dir(&guest, data_dir).await {
             Err(e) => errors.push(format!("{e:#}")),
@@ -1189,12 +1126,7 @@ async fn plex_security_harden(
         }
 
         if args.restart && !dry_run {
-            let restart = PlexRestartArgs {
-                runtime: args.runtime,
-                vmid: t.parse().ok(),
-                container: t.to_string(),
-            };
-            match lifecycle::restart_service(restart).await {
+            match service(&guest, ServiceAction::Restart).await {
                 Ok(_) => restarted = true,
                 Err(e) => errors.push(format!("restart: {e:#}")),
             }
@@ -1240,7 +1172,6 @@ mod tests {
     #[test]
     fn lxc_guest_op_callers_declare_the_proxmox_label_audit_tool_call() {
         use plugin_toolkit::contract::OrcaToolDef;
-        assert_eq!(PlexSecurityAudit::TOOL_CALLS, ["proxmox.guest.label.audit"]);
         assert_eq!(
             PlexSecurityHarden::TOOL_CALLS,
             ["proxmox.guest.label.audit"]
